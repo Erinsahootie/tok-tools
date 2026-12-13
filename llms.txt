@@ -1,0 +1,46 @@
+# tok-tools
+
+> Three tools an AI reaches for daily, written in Tok (the
+> token-efficient language designed for an AI author), plus an
+> MCP server that exposes them — and the Tok compiler — to any
+> MCP-capable AI. MIT licence. An AI's biggest cost is reading;
+> these cut the reading down to what matters.
+
+## Tools
+
+- **tokpack** (`pack.tok`): pack a repo's highest-value slices
+  under a token budget, with path:start-end provenance.
+  `./tokpack <dir> --budget 4000 --query "pmp page table walk"`
+  Measured: 747,362-token repo → 3,987 tokens (~187x) for that query.
+- **tokindex** (`index.tok`): definitions, references, callers,
+  blast radius. `./tokindex <dir> blast step --depth 2`
+  Heuristic textual parsing — a map, verify before surgery.
+- **tokdigest** (`digest.tok`): collapse a log's repeats, keep
+  every distinct error line with context. `./tokdigest boot.log`
+  Invariant: no distinct error line is ever dropped.
+
+## MCP server (for AIs)
+
+[mcp/tok_mcp_server.py](mcp/tok_mcp_server.py) — stdio JSON-RPC,
+Python stdlib only. Tools: `tokpack`, `tokindex`, `tokdigest`,
+`tok_compile` (Tok → RISC-V/x86-64 assembly), `tok_run` (compile +
+run natively; executes code, not a sandbox), `tok_reference`
+(Tok-for-AI book slices on demand). Config snippets for Claude
+Code / Cursor / generic clients in [mcp/README.md](mcp/README.md).
+
+## Build / test
+
+Needs sibling `../tok-lang`, Python 3, clang.
+
+```sh
+./build.sh            # or ./build.sh --selfhost (Tok compiler in Tok)
+python3 tests/run_tests.py
+python3 mcp/tests/test_mcp.py
+```
+
+## Docs
+
+- [README.md](README.md), [tokpack.md](tokpack.md),
+  [tokindex.md](tokindex.md), [tokdigest.md](tokdigest.md)
+- Tok language: https://github.com/Erinsahootie/tok-lang
+  (read book/Tok-for-AI.md before writing Tok)

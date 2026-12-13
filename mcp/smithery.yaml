@@ -1,0 +1,26 @@
+# Smithery listing draft for the Tok MCP server.
+# Not submitted. Smithery runs stdio servers from the repo;
+# the Tok tool binaries must be built (./build.sh, needs the
+# sibling tok-lang checkout) before the server can answer
+# tokpack/tokindex/tokdigest calls — the server auto-builds
+# once if they are missing and tok-lang is present.
+startCommand:
+  type: stdio
+  configSchema:
+    type: object
+    properties:
+      tokLangDir:
+        type: string
+        description: Path to a tok-lang checkout (tokc.py + book/Tok-for-AI.md)
+      roots:
+        type: string
+        description: Optional colon-separated allowlist of directories tools may read
+  commandFunction: |-
+    (config) => ({
+      command: 'python3',
+      args: ['mcp/tok_mcp_server.py'],
+      env: {
+        ...(config.tokLangDir ? { TOK_LANG_DIR: config.tokLangDir } : {}),
+        ...(config.roots ? { TOK_MCP_ROOTS: config.roots } : {}),
+      },
+    })

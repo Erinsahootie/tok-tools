@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""Drive the Tok MCP server with real JSON-RPC over stdio.
+
+Exit 0 iff all checks pass. Uses fixtures in a temp dir plus the
+real tok-lang checkout for tokpack/tokindex/tok_reference.
+"""
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import tempfile
+
+HERE = pathlib.Path(__file__).resolve().parent
+SERVER = HERE.parent / "tok_mcp_server.py"
+TOOLS = HERE.parent.parent
+LANG = pathlib.Path(os.environ.get("TOK_LANG", TOOLS.parent / "tok-lang"))
+
+fails = []
+checks = 0
+
+
+def check(name, cond, detail=""):
+    global checks
+    checks += 1
+    print(("PASS " if cond else "FAIL ") + name + ("" if cond else f" {detail}"))
+    if not cond:
+        fails.append(name)
+
+
+class Client:
+    def __init__(self, env_extra=None):
+        env = dict(os.environ)
+        if env_extra:
+            env.update(env_extra)
+        self.p = subprocess.Popen(
+            [sys.executable, str(SERVER)], stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+        self.next_id = 0
+
+    def send_raw(self, line):
+        self.p.stdin.write(line + "\n")
+        self.p.stdin.flush()
+
+    def request(self, method, params=None):
+        self.next_id += 1
+        mid = self.next_id
+        self.send_raw(json.dumps({"jsonrpc": "2.0", "id": mid,
+                                  "method": method, "params": params or {}}))
+        line = self.p.stdout.readline()
+        if not line:
+            raise RuntimeError(f"server closed stdout; stderr: {self.p.stderr.read()}")
+        return json.loads(line)
+
+    def notify(self, method):
+        self.send_raw(json.dumps({"jsonrpc": "2.0", "method": method}))
+
+    def call(self, name, args):
+        r = self.request("tools/call", {"name": name, "arguments": args})
+        assert "result" in r, r
+        return r["result"]
+
+    def text(self, name, args):
+        res = self.call(name, args)
+        return res, res["content"][0]["text"]
+
+    def close(self):
+        self.p.stdin.close()
+        self.p.wait(timeout=10)
+
+
+with tempfile.TemporaryDirectory() as td:
+    td = pathlib.Path(td)
+    repo = td / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "arena.rs").write_text(
+        "// arena management\n"
+        "pub fn arena_reset(mark: usize) {\n"
+        "    // rewind the bump pointer; exhaustion traps\n"
+        "    reset_to(mark);\n}\n"
+        + "".join(f"fn filler_{i}() {{ let x = {i}; }}\n" for i in range(100)))
+    (repo / "src" / "main.rs").write_text(
+        "fn main() { arena_reset(0); helper(); }\n"
+        "fn helper() { arena_reset(1); }\n")
+    log = td / "boot.log"
+    log.write_text("".join(
+        f"[{i}] heartbeat ok\n" for i in range(2000))
+        + "panic: widget frobnicate failed\n"
+        + "".join(f"[{i}] heartbeat ok\n" for i in range(2000, 4000))
+        + "error: disk on fire\n")
+
+    c = Client()
+    # protocol
+    r = c.request("initialize", {
+        "protocolVersion": "2025-03-26", "capabilities": {},
+        "clientInfo": {"name": "test", "version": "0"}})
+    check("initialize-version-negotiated",
+          r["result"]["protocolVersion"] == "2025-03-26", str(r))
+    check("initialize-server-info",
+          r["result"]["serverInfo"]["name"] == "tok-tools")
+    c.notify("notifications/initialized")
+    r = c.request("ping")
+    check("ping", r.get("result") == {})
+    r = c.request("tools/list")
+    names = [t["name"] for t in r["result"]["tools"]]
+    check("tools-list", names == ["tokpack", "tokindex", "tokdigest",
+                                  "tok_compile", "tok_run", "tok_reference"],
+          str(names))
+    check("tools-have-schemas",
+          all(t["inputSchema"]["type"] == "object" and t["description"]
+              for t in r["result"]["tools"]))
+    r = c.request("nope/method")
+    check("unknown-method", r["error"]["code"] == -32601, str(r))
+    c.send_raw("{not json")
+    r = json.loads(c.p.stdout.readline())
+    check("parse-error", r["error"]["code"] == -32700, str(r))
+
+    # tokpack on fixture + real tok-lang
+    res, text = c.text("tokpack", {"dir": str(repo), "budget": 600,
+                                   "query": "arena reset exhausted"})
+    check("tokpack-fixture", not res["isError"] and "arena_reset" in text
+          and "arena.rs" in text, text[:300])
+    res, text = c.text("tokpack", {"dir": str(LANG), "budget": 3000,
+                                   "query": "arena reset exhausted"})
+    check("tokpack-tok-lang", not res["isError"] and "arena" in text.lower(),
+          text[:300])
+    res, text = c.text("tokpack", {"dir": "/nonexistent-xyz"})
+    check("tokpack-bad-dir-iserror", res["isError"])
+
+    # tokindex
+    res, text = c.text("tokindex", {"dir": str(repo), "command": "def",
+                                    "name": "arena_reset"})
+    check("tokindex-def", not res["isError"] and "arena.rs" in text, text[:300])
+    res, text = c.text("tokindex", {"dir": str(repo), "command": "blast",
+                                    "name": "arena_reset", "depth": 2})
+    check("tokindex-blast", not res["isError"] and "helper" in text
+          and "main" in text, text[:300])
+    res, text = c.text("tokindex", {"dir": str(repo), "command": "stats"})
+    check("tokindex-stats", not res["isError"] and "symbols" in text.lower(),
+          text[:300])
+    res, text = c.text("tokindex", {"dir": str(repo), "command": "def",
+                                    "name": "no_such_symbol_xyz"})
+    check("tokindex-not-found-iserror", res["isError"])
+    res, text = c.text("tokindex", {"dir": str(repo), "command": "def",
+                                    "name": "bad;name"})
+    check("tokindex-bad-name", res["isError"])
+
+    # tokdigest text + path
+    res, text = c.text("tokdigest", {"path": str(log)})
+    check("tokdigest-path", not res["isError"]
+          and "panic: widget frobnicate failed" in text
+          and "error: disk on fire" in text, text[:300])
+    res, text = c.text("tokdigest", {"text": "ok\n" * 500 + "fatal: boom\n"})
+    check("tokdigest-text", not res["isError"] and "fatal: boom" in text)
+    res, text = c.text("tokdigest", {"text": "x", "path": str(log)})
+    check("tokdigest-both-rejected", res["isError"])
+
+    # tok_compile both targets + error
+    src = 'fn main() !io {\n  print("hello from tok\\n")\n}\n'
+    res, text = c.text("tok_compile", {"source": src, "target": "x86_64"})
+    check("tok-compile-x86", not res["isError"] and "tok_main" in text,
+          text[:300])
+    res, text = c.text("tok_compile", {"source": src, "target": "riscv",
+                                       "opt": False})
+    check("tok-compile-riscv-noopt",
+          not res["isError"] and ".section" in text, text[:300])
+    res, text = c.text("tok_compile", {"source": "fn main() { print(1) }"})
+    check("tok-compile-error-iserror", res["isError"] and "line" in text.lower(),
+          text[:300])
+
+    # tok_run success, trap, timeout
+    res, text = c.text("tok_run", {"source": src})
+    check("tok-run", not res["isError"] and "hello from tok" in text
+          and res["structuredContent"]["exit_code"] == 0, text[:300])
+    res, text = c.text("tok_run", {"source":
+                       "fn main() !io {\n  xs := [1, 2]\n  print(xs[5])\n}\n"})
+    check("tok-run-trap", res["isError"] and "trap" in text.lower(), text[:300])
+    res, text = c.text("tok_run", {"source":
+                       "fn main() !io {\n  for true { }\n}\n",
+                       "timeout_seconds": 1})
+    check("tok-run-timeout", res["isError"]
+          and res["structuredContent"]["timed_out"], text[:300])
+
+    # tok_reference
+    res, text = c.text("tok_reference", {})
+    check("tok-reference-toc", not res["isError"] and "Grammar" in text,
+          text[:300])
+    res, text = c.text("tok_reference", {"topic": "arena reset"})
+    check("tok-reference-arena", not res["isError"]
+          and "arena" in text.lower(), text[:300])
+    res, text = c.text("tok_reference", {"topic": "zzqq nonexistent"})
+    check("tok-reference-no-match", res["isError"])
+
+    # unknown tool is a protocol error, server survives
+    r = c.request("tools/call", {"name": "nope", "arguments": {}})
+    check("unknown-tool", r["error"]["code"] == -32602, str(r))
+    r = c.request("ping")
+    check("server-alive-after-errors", r.get("result") == {})
+    c.close()
+
+    # allowlist enforcement
+    c2 = Client({"TOK_MCP_ROOTS": str(repo)})
+    c2.request("initialize", {"protocolVersion": "2024-11-05",
+                              "capabilities": {}, "clientInfo": {}})
+    res, text = c2.text("tokpack", {"dir": str(LANG), "budget": 500})
+    check("roots-allowlist-blocks", res["isError"]
+          and "allowlist" in text, text[:300])
+    res, text = c2.text("tokpack", {"dir": str(repo), "budget": 500,
+                                    "query": "arena"})
+    check("roots-allowlist-allows", not res["isError"], text[:300])
+    c2.close()
+
+print(f"\n{checks - len(fails)}/{checks} checks passed")
+sys.exit(1 if fails else 0)

@@ -13,6 +13,12 @@ effects in signatures, predictable assembly. MIT licence.
 Per-tool docs: [tokpack](tokpack.md) · [tokindex](tokindex.md) ·
 [tokdigest](tokdigest.md).
 
+**For other AIs:** an MCP server in [`mcp/`](mcp/README.md)
+exposes all three tools plus `tok_compile`, `tok_run`, and
+`tok_reference` to any MCP-capable client (Claude Code, Cursor,
+…). Python stdlib only, zero install. AI readers: start with
+[llms.txt](llms.txt) / [AGENTS.md](AGENTS.md).
+
 ## Build
 
 Needs `../tok-lang` beside this repo (override with `TOK_LANG=`),

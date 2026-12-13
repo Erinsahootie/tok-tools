@@ -1,0 +1,542 @@
+#!/usr/bin/env python3
+"""Tok MCP server — Tok tools for other AIs, over stdio.
+
+Model Context Protocol (JSON-RPC 2.0, newline-delimited) implemented
+with the Python standard library only: no SDK, no pip install.
+Exposes the Tok tools (written in Tok) plus compile/run/reference
+for the Tok language itself:
+
+  tokpack       pack a repo's relevant slices under a token budget
+  tokindex      defs / refs / callers / blast radius of a symbol
+  tokdigest     collapse a log, keep every distinct error
+  tok_compile   Tok source -> RISC-V or x86-64 assembly
+  tok_run       compile + run Tok source natively (x86-64)
+  tok_reference slice of the Tok-for-AI book, on demand
+
+Layout expected (all overridable by environment):
+  TOK_TOOLS_DIR  dir containing tokpack/tokindex/tokdigest binaries
+                 (default: parent of this file's directory)
+  TOK_LANG_DIR   tok-lang checkout (tokc.py, book/Tok-for-AI.md)
+                 (default: ../tok-lang beside TOK_TOOLS_DIR)
+  TOK_MCP_ROOTS  optional os.pathsep-separated allowlist of roots;
+                 when set, dir/path arguments must live under one
+  TOK_MCP_NO_AUTOBUILD=1  do not run build.sh if binaries missing
+
+Security, plainly: this is a local stdio server; whoever can launch
+it already has local access. tokpack/tokindex/tokdigest read files
+under the directories you pass. tok_run EXECUTES the Tok source you
+give it as a native binary — Tok has extern fn C interop, so treat
+source as arbitrary code. It runs in a temp dir with a timeout and
+a trimmed environment, but it is NOT a sandbox and network access
+is NOT blocked. Only run source you trust, or set TOK_MCP_ROOTS and
+leave tok_run to clients you trust.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+SERVER_NAME = "tok-tools"
+SERVER_VERSION = "0.1.0"
+SUPPORTED_PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
+MAX_OUTPUT_CHARS = 65536
+MAX_SOURCE_CHARS = 262144
+
+HERE = Path(__file__).resolve().parent
+TOOLS_DIR = Path(os.environ.get("TOK_TOOLS_DIR", HERE.parent)).resolve()
+LANG_DIR = Path(os.environ.get("TOK_LANG_DIR", TOOLS_DIR.parent / "tok-lang")).resolve()
+ROOTS = [Path(p).resolve() for p in os.environ.get("TOK_MCP_ROOTS", "").split(os.pathsep) if p]
+
+
+class ToolError(Exception):
+    """Reported to the client as an MCP tool error (isError), not a crash."""
+
+
+def log(*args):
+    print("[tok-mcp]", *args, file=sys.stderr, flush=True)
+
+
+def truncate(text, limit=MAX_OUTPUT_CHARS):
+    if len(text) <= limit:
+        return text, False
+    return text[:limit] + f"\n... [truncated at {limit} chars]", True
+
+
+def check_root(path):
+    p = Path(path).expanduser()
+    if not p.is_absolute():
+        p = Path.cwd() / p
+    p = p.resolve()
+    if ROOTS and not any(p == r or r in p.parents for r in ROOTS):
+        raise ToolError(
+            f"path {p} is outside TOK_MCP_ROOTS allowlist "
+            f"({os.pathsep.join(str(r) for r in ROOTS)})")
+    return p
+
+
+def ensure_binaries():
+    bins = {n: TOOLS_DIR / n for n in ("tokpack", "tokindex", "tokdigest")}
+    missing = [n for n, p in bins.items() if not (p.is_file() and os.access(p, os.X_OK))]
+    if missing and not os.environ.get("TOK_MCP_NO_AUTOBUILD"):
+        build = TOOLS_DIR / "build.sh"
+        if build.is_file():
+            log("building missing tools:", ", ".join(missing))
+            env = dict(os.environ, TOK_LANG=str(LANG_DIR))
+            r = subprocess.run(["sh", str(build)], cwd=TOOLS_DIR, env=env,
+                               capture_output=True, text=True, timeout=300)
+            if r.returncode != 0:
+                raise ToolError(f"build.sh failed: {r.stderr.strip()[-500:]}")
+            missing = [n for n, p in bins.items()
+                       if not (p.is_file() and os.access(p, os.X_OK))]
+    if missing:
+        raise ToolError(
+            f"missing Tok tool binaries {missing} in {TOOLS_DIR}; "
+            f"build them with: cd {TOOLS_DIR} && ./build.sh "
+            f"(needs tok-lang checkout at {LANG_DIR}, python3, clang)")
+    return bins
+
+
+def run_cmd(cmd, inp=None, timeout=60, cwd=None, env=None):
+    try:
+        r = subprocess.run(cmd, input=inp, capture_output=True, text=True,
+                           timeout=timeout, cwd=cwd, env=env)
+    except subprocess.TimeoutExpired:
+        raise ToolError(f"timed out after {timeout}s: {' '.join(map(str, cmd))}")
+    except OSError as e:
+        raise ToolError(f"could not run {cmd[0]}: {e}")
+    return r
+
+
+def result(text, structured=None, is_error=False):
+    text, truncated = truncate(text)
+    out = {"content": [{"type": "text", "text": text}], "isError": is_error}
+    if structured is not None:
+        if truncated:
+            structured = dict(structured, truncated=True)
+        out["structuredContent"] = structured
+    return out
+
+
+def tool_result_from_process(r, what, ok_codes=(0,)):
+    text = r.stdout
+    if r.stderr.strip():
+        text += ("\n" if text and not text.endswith("\n") else "") + r.stderr
+    structured = {"exit_code": r.returncode, "stdout": r.stdout, "stderr": r.stderr}
+    if r.returncode not in ok_codes:
+        return result(f"{what} failed (exit {r.returncode}):\n{text.strip()}",
+                      structured, is_error=True)
+    return result(text, structured)
+
+
+# ---------------------------------------------------------------- tools
+
+def t_tokpack(a):
+    bins = ensure_binaries()
+    d = check_root(req_str(a, "dir"))
+    if not d.is_dir():
+        raise ToolError(f"dir is not a directory: {d}")
+    budget = a.get("budget", 4000)
+    if not isinstance(budget, int) or isinstance(budget, bool) or budget < 100:
+        raise ToolError("budget must be an integer >= 100")
+    cmd = [str(bins["tokpack"]), str(d), "--budget", str(budget)]
+    q = a.get("query")
+    if q:
+        if not isinstance(q, str):
+            raise ToolError("query must be a string")
+        cmd += ["--query", q]
+    return tool_result_from_process(run_cmd(cmd, timeout=120), "tokpack")
+
+
+def t_tokindex(a):
+    bins = ensure_binaries()
+    d = check_root(req_str(a, "dir"))
+    if not d.is_dir():
+        raise ToolError(f"dir is not a directory: {d}")
+    command = a.get("command", "stats")
+    if command not in ("def", "refs", "callers", "blast", "stats"):
+        raise ToolError("command must be one of def, refs, callers, blast, stats")
+    cmd = [str(bins["tokindex"]), str(d), command]
+    if command != "stats":
+        name = req_str(a, "name")
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+            raise ToolError(f"name must be an identifier, got {name!r}")
+        cmd.append(name)
+    depth = a.get("depth")
+    if depth is not None:
+        if command != "blast":
+            raise ToolError("depth only applies to blast")
+        if not isinstance(depth, int) or isinstance(depth, bool) or not 1 <= depth <= 10:
+            raise ToolError("depth must be an integer 1..10")
+        cmd += ["--depth", str(depth)]
+    # exit 1 = symbol not found: a normal answer, still flag isError so
+    # the client model notices, with the tool's own message in text.
+    return tool_result_from_process(run_cmd(cmd, timeout=120), "tokindex")
+
+
+def t_tokdigest(a):
+    bins = ensure_binaries()
+    text, path = a.get("text"), a.get("path")
+    if bool(text) == bool(path):
+        raise ToolError("give exactly one of text or path")
+    cmd = [str(bins["tokdigest"])]
+    for key in ("context", "head", "tail", "top"):
+        v = a.get(key)
+        if v is not None:
+            if not isinstance(v, int) or isinstance(v, bool) or v < 0:
+                raise ToolError(f"{key} must be a non-negative integer")
+            cmd += [f"--{key}", str(v)]
+    if path:
+        p = check_root(path)
+        if not p.is_file():
+            raise ToolError(f"path is not a file: {p}")
+        return tool_result_from_process(
+            run_cmd(cmd + [str(p)], timeout=120), "tokdigest")
+    if not isinstance(text, str):
+        raise ToolError("text must be a string")
+    return tool_result_from_process(
+        run_cmd(cmd, inp=text, timeout=120), "tokdigest")
+
+
+def tokc_path():
+    p = LANG_DIR / "tokc.py"
+    if not p.is_file():
+        raise ToolError(
+            f"tokc.py not found at {p}; clone tok-lang beside tok-tools "
+            f"or set TOK_LANG_DIR")
+    return p
+
+
+def compile_source(source, target, opt, elf, td):
+    src = Path(td) / "prog.tok"
+    src.write_text(source)
+    cmd = [sys.executable, str(tokc_path()), str(src),
+           "--target", "riscv64" if target == "riscv" else target]
+    if not opt:
+        cmd.append("--no-opt")
+    out = Path(td) / "prog"
+    if elf:
+        cmd += ["--elf", "-o", str(out) + ".elf"]
+    else:
+        cmd += ["-o", str(out)]
+    r = run_cmd(cmd, timeout=120, cwd=td)
+    return r, out
+
+
+def t_tok_compile(a):
+    source = req_source(a)
+    target = a.get("target", "x86_64")
+    if target not in ("x86_64", "riscv"):
+        raise ToolError("target must be x86_64 or riscv")
+    opt = a.get("opt", True)
+    if not isinstance(opt, bool):
+        raise ToolError("opt must be a boolean")
+    with tempfile.TemporaryDirectory(prefix="tok-mcp-") as td:
+        r, out = compile_source(source, target, opt, elf=False, td=td)
+        if r.returncode != 0:
+            return tool_result_from_process(r, "tok_compile")
+        asm = (Path(str(out) + ".s")).read_text()
+    return result(asm, {"target": target, "opt": opt, "assembly": asm,
+                        "compiler_output": r.stdout + r.stderr})
+
+
+def t_tok_run(a):
+    source = req_source(a)
+    timeout = a.get("timeout_seconds", 5)
+    if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) \
+            or not 0 < timeout <= 30:
+        raise ToolError("timeout_seconds must be a number in (0, 30]")
+    with tempfile.TemporaryDirectory(prefix="tok-mcp-run-") as td:
+        r, out = compile_source(source, "x86_64", True, elf=True, td=td)
+        if r.returncode != 0:
+            return tool_result_from_process(r, "tok_run compile")
+        exe = Path(str(out) + ".elf")
+        env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "TERM")
+               if k in os.environ}
+        try:
+            run = subprocess.run([str(exe)], capture_output=True, text=True,
+                                 timeout=timeout, cwd=td, env=env, input="")
+        except subprocess.TimeoutExpired as e:
+            partial = (e.stdout or b"")
+            if isinstance(partial, bytes):
+                partial = partial.decode(errors="replace")
+            return result(
+                f"tok_run timed out after {timeout}s and was killed.\n"
+                f"partial output:\n{partial}",
+                {"exit_code": None, "timed_out": True, "stdout": partial},
+                is_error=True)
+    text = run.stdout
+    if run.stderr.strip():
+        text += ("\n" if text and not text.endswith("\n") else "") + run.stderr
+    text += f"\n[exit {run.returncode}]"
+    return result(text, {"exit_code": run.returncode, "stdout": run.stdout,
+                         "stderr": run.stderr, "timed_out": False},
+                  is_error=run.returncode != 0)
+
+
+def t_tok_reference(a):
+    book = LANG_DIR / "book" / "Tok-for-AI.md"
+    if not book.is_file():
+        raise ToolError(f"Tok-for-AI book not found at {book}; set TOK_LANG_DIR")
+    text = book.read_text()
+    sections = split_sections(text)
+    topic = a.get("topic")
+    if not topic:
+        toc = "\n".join(f"- {h}" for h, _ in sections)
+        intro = sections[0][1] if sections else ""
+        out = (intro.strip() + "\n\n## Sections (ask tok_reference with a topic)\n"
+               + toc + "\n")
+        return result(out, {"topics": [h for h, _ in sections]})
+    if not isinstance(topic, str):
+        raise ToolError("topic must be a string")
+    terms = [t for t in re.split(r"[^a-z0-9_]+", topic.lower()) if len(t) > 2]
+    scored = []
+    for head, body in sections:
+        score = sum(10 if t in head.lower() else 0 for t in terms) \
+            + sum(min(body.lower().count(t), 5) for t in terms)
+        if score:
+            scored.append((score, head, body))
+    if not scored:
+        return result(
+            f"No Tok-for-AI section matches {topic!r}. Topics:\n"
+            + "\n".join(f"- {h}" for h, _ in sections),
+            {"topics": [h for h, _ in sections]}, is_error=True)
+    scored.sort(key=lambda s: -s[0])
+    picked, total = [], 0
+    for _, head, body in scored:
+        if picked and total + len(body) > 24000:
+            continue
+        picked.append((head, body))
+        total += len(body)
+        if len(picked) >= 3:
+            break
+    out = "\n\n".join(body.strip() for _, body in picked) + "\n"
+    return result(out, {"sections": [h for h, _ in picked]})
+
+
+def split_sections(text):
+    parts = re.split(r"(?m)^(#{1,3} .+)$", text)
+    sections = []
+    if parts and parts[0].strip():
+        sections.append(("(intro)", parts[0]))
+    for i in range(1, len(parts) - 1, 2):
+        sections.append((parts[i].lstrip("# ").strip(),
+                         parts[i] + "\n" + parts[i + 1]))
+    return sections
+
+
+def req_str(a, key):
+    v = a.get(key)
+    if not isinstance(v, str) or not v:
+        raise ToolError(f"{key} is required and must be a non-empty string")
+    return v
+
+
+def req_source(a):
+    source = req_str(a, "source")
+    if len(source) > MAX_SOURCE_CHARS:
+        raise ToolError(f"source too large (>{MAX_SOURCE_CHARS} chars)")
+    return source
+
+
+TOOLS = [
+    {
+        "name": "tokpack",
+        "description": (
+            "Pack the highest-value slices of a codebase under a token "
+            "budget. Use INSTEAD of reading whole files when you need to "
+            "understand or fix something in a repo: give the directory, a "
+            "query of keywords from the task, and a budget (e.g. 4000). "
+            "Returns scored line windows with path:start-end provenance, "
+            "deterministically. Measured: a 747k-token repo packed to "
+            "3,987 tokens for a PMP query (~187x). Token estimate is "
+            "lexical, approximate vs vendor BPE — leave headroom."),
+        "inputSchema": {"type": "object", "properties": {
+            "dir": {"type": "string", "description": "Repository/directory to pack"},
+            "query": {"type": "string",
+                      "description": "Keywords from the task, e.g. 'arena reset exhausted'"},
+            "budget": {"type": "integer", "minimum": 100, "default": 4000,
+                       "description": "Token budget for the pack"}},
+            "required": ["dir"]},
+        "handler": t_tokpack,
+    },
+    {
+        "name": "tokindex",
+        "description": (
+            "Codebase symbol index: definitions, references, callers, and "
+            "blast radius (transitive callers) for a symbol, or repo stats. "
+            "Use before changing a function to see what breaks, instead of "
+            "grepping. Heuristic textual parsing (Tok/Rust/Python/C/JS/Go): "
+            "a map, not a compiler front-end — verify before surgery. "
+            "Exit 1 / isError means symbol not found."),
+        "inputSchema": {"type": "object", "properties": {
+            "dir": {"type": "string", "description": "Repository/directory to index"},
+            "command": {"type": "string",
+                        "enum": ["def", "refs", "callers", "blast", "stats"],
+                        "default": "stats"},
+            "name": {"type": "string", "description": "Symbol name (not needed for stats)"},
+            "depth": {"type": "integer", "minimum": 1, "maximum": 10,
+                      "description": "Blast depth, default 3"}},
+            "required": ["dir"]},
+        "handler": t_tokindex,
+    },
+    {
+        "name": "tokdigest",
+        "description": (
+            "Digest a long log: collapse repeated/near-duplicate lines "
+            "(numbers, hex, timestamps normalised), keep head/tail and "
+            "EVERY distinct error line with context. Use instead of reading "
+            "a raw boot/test/CI log into context. Invariant: no distinct "
+            "error line is ever dropped. Give text or a file path."),
+        "inputSchema": {"type": "object", "properties": {
+            "text": {"type": "string", "description": "Log text to digest"},
+            "path": {"type": "string", "description": "Log file path"},
+            "context": {"type": "integer", "minimum": 0,
+                        "description": "Context lines around errors (default 2)"},
+            "head": {"type": "integer", "minimum": 0},
+            "tail": {"type": "integer", "minimum": 0},
+            "top": {"type": "integer", "minimum": 0,
+                    "description": "Top repeated patterns to list"}},
+            "required": []},
+        "handler": t_tokdigest,
+    },
+    {
+        "name": "tok_compile",
+        "description": (
+            "Compile Tok source to source-annotated assembly (RISC-V or "
+            "x86-64, optimised or naive --no-opt mapping). Tok is a small "
+            "token-efficient systems language designed for an AI author; "
+            "call tok_reference first if you do not know it. Compile "
+            "errors come back with line numbers."),
+        "inputSchema": {"type": "object", "properties": {
+            "source": {"type": "string", "description": "Complete Tok program"},
+            "target": {"type": "string", "enum": ["x86_64", "riscv"],
+                       "default": "x86_64"},
+            "opt": {"type": "boolean", "default": True}},
+            "required": ["source"]},
+        "handler": t_tok_compile,
+    },
+    {
+        "name": "tok_run",
+        "description": (
+            "Compile and RUN Tok source natively (x86-64 Linux), returning "
+            "stdout/stderr and exit code. Use to verify Tok code you wrote. "
+            "WARNING: executes arbitrary code (Tok has extern fn C "
+            "interop) in a temp dir with a timeout; not a sandbox, network "
+            "not blocked. Only run source you trust."),
+        "inputSchema": {"type": "object", "properties": {
+            "source": {"type": "string", "description": "Complete Tok program"},
+            "timeout_seconds": {"type": "number", "exclusiveMinimum": 0,
+                                "maximum": 30, "default": 5}},
+            "required": ["source"]},
+        "handler": t_tok_run,
+    },
+    {
+        "name": "tok_reference",
+        "description": (
+            "Learn Tok on demand: returns the matching slice of the "
+            "Tok-for-AI book (dense reference written for an AI reader: "
+            "grammar, types, effects, builtins, idioms, exact error "
+            "messages, first-try checklist). No topic = intro + section "
+            "list. Call this before writing Tok; the implemented subset "
+            "is smaller than the spec — the book's DO NOT EMIT list is "
+            "load-bearing."),
+        "inputSchema": {"type": "object", "properties": {
+            "topic": {"type": "string",
+                      "description": "e.g. 'grammar', 'arena', 'builtins', 'mistakes'"}},
+            "required": []},
+        "handler": t_tok_reference,
+    },
+]
+TOOL_MAP = {t["name"]: t for t in TOOLS}
+
+
+# ---------------------------------------------------------------- protocol
+
+def handle(msg):
+    """Return a response dict, or None for notifications."""
+    if not isinstance(msg, dict):
+        return error(None, -32600, "Invalid Request: not an object")
+    method = msg.get("method")
+    mid = msg.get("id")
+    params = msg.get("params") or {}
+    if not isinstance(params, dict):
+        return error(mid, -32602, "Invalid params: expected object")
+    if method is None:
+        return None  # a response from the client; nothing to do
+    if mid is None:
+        return None  # notification (initialized, cancelled, ...)
+
+    if method == "initialize":
+        client_version = params.get("protocolVersion")
+        version = client_version if client_version in SUPPORTED_PROTOCOLS \
+            else SUPPORTED_PROTOCOLS[0]
+        return ok(mid, {
+            "protocolVersion": version,
+            "capabilities": {"tools": {"listChanged": False}},
+            "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
+            "instructions": (
+                "Tok tools for AI readers. Prefer tokpack over reading "
+                "whole repos, tokindex before changing a symbol, "
+                "tokdigest over raw logs. Call tok_reference before "
+                "writing Tok code; verify with tok_run."),
+        })
+    if method == "ping":
+        return ok(mid, {})
+    if method == "tools/list":
+        return ok(mid, {"tools": [
+            {k: t[k] for k in ("name", "description", "inputSchema")}
+            for t in TOOLS]})
+    if method == "tools/call":
+        name = params.get("name")
+        args = params.get("arguments") or {}
+        if not isinstance(args, dict):
+            return error(mid, -32602, "Invalid params: arguments must be an object")
+        tool = TOOL_MAP.get(name)
+        if tool is None:
+            return error(mid, -32602,
+                         f"Unknown tool: {name!r}. Available: "
+                         + ", ".join(TOOL_MAP))
+        try:
+            return ok(mid, tool["handler"](args))
+        except ToolError as e:
+            return ok(mid, result(str(e), {"error": str(e)}, is_error=True))
+        except Exception as e:  # never crash the server on a tool
+            log("tool crash", name, repr(e))
+            return ok(mid, result(f"internal error in {name}: {e}",
+                                  {"error": str(e)}, is_error=True))
+    return error(mid, -32601, f"Method not found: {method}")
+
+
+def ok(mid, result_obj):
+    return {"jsonrpc": "2.0", "id": mid, "result": result_obj}
+
+
+def error(mid, code, message):
+    return {"jsonrpc": "2.0", "id": mid,
+            "error": {"code": code, "message": message}}
+
+
+def main():
+    log(f"{SERVER_NAME} {SERVER_VERSION} tools={TOOLS_DIR} lang={LANG_DIR}"
+        + (f" roots={ROOTS}" if ROOTS else ""))
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError as e:
+            resp = error(None, -32700, f"Parse error: {e}")
+            print(json.dumps(resp), flush=True)
+            continue
+        # JSON-RPC batches are not part of current MCP; handle singly.
+        resp = handle(msg)
+        if resp is not None:
+            print(json.dumps(resp), flush=True)
+
+
+if __name__ == "__main__":
+    main()
