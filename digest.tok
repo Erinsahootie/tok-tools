@@ -1,0 +1,384 @@
+// tokdigest — log digester for AI readers, written in Tok.
+// Collapses repeated/near-duplicate lines (numbers, hex, addresses,
+// timestamps normalised), keeps every distinct error line with
+// context, head and tail, and summarises top patterns.
+
+extern fn read(fd:i32, ptr:i64, n:i64) -> i64 !io
+
+g_parse_ok := false
+g_lines_cap := 600000
+g_l_off := alloc(i32, 600000)
+g_l_len := alloc(i32, 600000)
+g_l_group := alloc(i32, 600000)
+g_l_err := alloc(u8, 600000)
+g_l_emit := alloc(u8, 600000)
+g_nlines := 0
+g_norm_pool := alloc(u8, 16777216)
+g_norm_used := 0
+g_groups_cap := 300000
+g_g_off := alloc(i32, 300000)
+g_g_len := alloc(i32, 300000)
+g_g_first := alloc(i32, 300000)
+g_g_last := alloc(i32, 300000)
+g_g_count := alloc(i32, 300000)
+g_g_next := alloc(i32, 300000)
+g_ngroups := 0
+g_hash_cap := 524288
+g_hash := alloc(i32, 524288)
+g_sort_tmp := alloc(i64, 300000)
+g_err_total := 0
+g_err_distinct := 0
+
+fn lower(c:u8) -> u8 {
+  if c >= 'A' && c <= 'Z' { ret c + 32 }
+  ret c
+}
+fn is_alpha(c:u8) -> bool {
+  ret (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+fn is_digit(c:u8) -> bool { ret c >= '0' && c <= '9' }
+fn is_hex(c:u8) -> bool {
+  ret is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+fn eq(a:[]u8, b:[]u8) -> bool {
+  if len(a) != len(b) { ret false }
+  for i in 0..len(a) { if a[i] != b[i] { ret false } }
+  ret true
+}
+fn count_ci(a:[]u8, term:[]u8) -> i64 {
+  if len(term) == 0 || len(term) > len(a) { ret 0 }
+  n := 0
+  i := 0
+  for i + len(term) <= len(a) {
+    hit := true
+    for j in 0..len(term) {
+      if lower(a[i + j]) != lower(term[j]) { hit = false; break }
+    }
+    if hit { n += 1; i += len(term) } else { i += 1 }
+  }
+  ret n
+}
+fn contains_ci(a:[]u8, term:[]u8) -> bool { ret count_ci(a, term) > 0 }
+fn parse_i64(a:[]u8) -> i64 {
+  g_parse_ok = false
+  if len(a) == 0 { ret 0 }
+  n := 0
+  for i in 0..len(a) {
+    if !is_digit(a[i]) { ret 0 }
+    n = n * 10 + i64(a[i] - '0')
+  }
+  g_parse_ok = true
+  ret n
+}
+fn hash_str(a:[]u8, cap:i64) -> i64 {
+  h := 5381 % cap
+  for i in 0..len(a) { h = (h * 131 + i64(a[i])) % cap }
+  ret h
+}
+fn is_error_line(a:[]u8) -> bool {
+  if contains_ci(a, "error") || contains_ci(a, "panic") { ret true }
+  if contains_ci(a, "fault") || contains_ci(a, "fatal") { ret true }
+  if contains_ci(a, "exception") || contains_ci(a, "segfault") { ret true }
+  if contains_ci(a, "trap:") || contains_ci(a, "assert") { ret true }
+  if contains_ci(a, "failed") || contains_ci(a, "failure") { ret true }
+  if contains_ci(a, "warn") || contains_ci(a, "denied") { ret true }
+  if contains_ci(a, "timeout") || contains_ci(a, "timed out") { ret true }
+  if contains_ci(a, "cannot") || contains_ci(a, "unable") { ret true }
+  ret false
+}
+// Normalise into g_norm_pool at g_norm_used; returns length written.
+// Digits -> #, 0x.. -> 0x#, long hex/uuid-ish runs -> #, whitespace
+// collapsed, lowercased.
+fn normalise(a:[]u8) -> i64 {
+  start := g_norm_used
+  i := 0
+  last_space := true
+  for i < len(a) {
+    c := a[i]
+    if g_norm_used >= len(g_norm_pool) - 8 { break }
+    if c == ' ' || c == 9 || c == 13 {
+      if !last_space {
+        g_norm_pool[g_norm_used] = ' '
+        g_norm_used += 1
+        last_space = true
+      }
+      i += 1
+      continue
+    }
+    last_space = false
+    if c == '0' && i + 2 < len(a) && (a[i + 1] == 'x' || a[i + 1] == 'X') && is_hex(a[i + 2]) {
+      g_norm_pool[g_norm_used] = '0'; g_norm_used += 1
+      g_norm_pool[g_norm_used] = 'x'; g_norm_used += 1
+      g_norm_pool[g_norm_used] = '#'; g_norm_used += 1
+      i += 2
+      for i < len(a) && is_hex(a[i]) { i += 1 }
+      continue
+    }
+    if is_digit(c) {
+      // number, possibly with . , : - / separators (timestamps, IPs)
+      g_norm_pool[g_norm_used] = '#'; g_norm_used += 1
+      for i < len(a) && (is_digit(a[i]) || a[i] == '.' || a[i] == ',' || a[i] == ':' || a[i] == '-') {
+        // stop separator run before a letter segment like 12abc
+        if !is_digit(a[i]) && i + 1 < len(a) && !is_digit(a[i + 1]) { break }
+        i += 1
+      }
+      continue
+    }
+    if is_hex(c) && !is_digit(c) {
+      // long hex-ish run containing a digit -> #
+      j := i
+      has_digit := false
+      for j < len(a) && (is_hex(a[j]) || a[j] == '-') {
+        if is_digit(a[j]) { has_digit = true }
+        j += 1
+      }
+      if has_digit && j - i >= 8 {
+        g_norm_pool[g_norm_used] = '#'; g_norm_used += 1
+        i = j
+        continue
+      }
+    }
+    g_norm_pool[g_norm_used] = lower(c)
+    g_norm_used += 1
+    i += 1
+  }
+  if g_norm_used > start && g_norm_pool[g_norm_used - 1] == ' ' {
+    g_norm_used -= 1
+  }
+  ret g_norm_used - start
+}
+fn group_for(norm:[]u8, line_no:i64) -> i64 {
+  bucket := hash_str(norm, g_hash_cap)
+  g := i64(g_hash[bucket]) - 1
+  for g >= 0 {
+    if eq(sub(g_norm_pool, i64(g_g_off[g]), i64(g_g_off[g]) + i64(g_g_len[g])), norm) {
+      g_g_count[g] += 1
+      g_g_last[g] = i32(line_no)
+      ret g
+    }
+    g = i64(g_g_next[g])
+  }
+  if g_ngroups >= g_groups_cap { ret -1 }
+  g = g_ngroups
+  g_g_off[g] = i32(g_norm_used - len(norm))
+  g_g_len[g] = i32(len(norm))
+  g_g_first[g] = i32(line_no)
+  g_g_last[g] = i32(line_no)
+  g_g_count[g] = 1
+  g_g_next[g] = g_hash[bucket] - 1
+  g_hash[bucket] = i32(g + 1)
+  g_ngroups += 1
+  ret g
+}
+fn cmp_group(a:i64, b:i64) -> i64 {
+  if g_g_count[a] != g_g_count[b] {
+    if g_g_count[a] > g_g_count[b] { ret -1 }
+    ret 1
+  }
+  if g_g_first[a] < g_g_first[b] { ret -1 }
+  if g_g_first[a] > g_g_first[b] { ret 1 }
+  ret 0
+}
+fn msort(ord:[]i64, lo:i64, hi:i64) {
+  if hi - lo < 2 { ret; }
+  mid := (lo + hi) / 2
+  msort(ord, lo, mid)
+  msort(ord, mid, hi)
+  i := lo
+  j := mid
+  k := lo
+  for i < mid && j < hi {
+    if cmp_group(ord[i], ord[j]) <= 0 {
+      g_sort_tmp[k] = ord[i]; i += 1
+    } else {
+      g_sort_tmp[k] = ord[j]; j += 1
+    }
+    k += 1
+  }
+  for i < mid { g_sort_tmp[k] = ord[i]; i += 1; k += 1 }
+  for j < hi { g_sort_tmp[k] = ord[j]; j += 1; k += 1 }
+  for t in lo..hi { ord[t] = g_sort_tmp[t] }
+}
+fn usage() !io {
+  eprint("usage: tokdigest [file|-] [--context N] [--head N] [--tail N] [--top N]\n")
+  eprint("       tokdigest --selftest | --help\n")
+  eprint("No file (or -) reads stdin.\n")
+}
+fn main() -> i64 !io {
+  ctx := 2
+  head := 20
+  tail := 20
+  top := 10
+  path := alloc(u8, 0)
+  i := 1
+  for i < nargs() {
+    a := arg(i)
+    if eq(a, "--help") || eq(a, "-h") { usage(); ret 0 }
+    else if eq(a, "--selftest") {
+      fails := 0
+      mark := arena_mark()
+      g_norm_used = 0
+      n1 := normalise("2026-12-13 07:00:01 ERROR addr 0xdeadbeef code 42")
+      s1 := sub(g_norm_pool, 0, n1)
+      g_norm_used = n1
+      n2 := normalise("2027-01-01 23:59:59 error addr 0x1234 code 7")
+      s2 := sub(g_norm_pool, n1, n1 + n2)
+      if !eq(s1, s2) { fails += 1; eprint("FAIL normalise grouping\n") }
+      if !is_error_line("kernel panic - not syncing") { fails += 1; eprint("FAIL error detect\n") }
+      if is_error_line("all services started") { fails += 1; eprint("FAIL error false positive\n") }
+      arena_reset(mark)
+      if fails == 0 { print("selftest: all passed\n"); ret 0 }
+      ret 1
+    } else if eq(a, "--context") || eq(a, "--head") || eq(a, "--tail") || eq(a, "--top") {
+      if i + 1 >= nargs() { usage(); ret 2 }
+      v := parse_i64(arg(i + 1))
+      if !g_parse_ok || v < 0 || v > 1000 { eprint("tokdigest: bad number\n"); ret 2 }
+      if eq(a, "--context") { ctx = v }
+      if eq(a, "--head") { head = v }
+      if eq(a, "--tail") { tail = v }
+      if eq(a, "--top") { top = v }
+      i += 2
+    } else if eq(a, "-") {
+      i += 1
+    } else if len(path) == 0 {
+      path = a
+      i += 1
+    } else {
+      usage()
+      ret 2
+    }
+  }
+  data := alloc(u8, 0)
+  if len(path) > 0 {
+    data = readfile(path)
+    if len(data) == 0 {
+      eprint("tokdigest: cannot read (or empty) "); eprint(path); eprint("\n")
+      ret 1
+    }
+  } else {
+    buf := alloc(u8, 16777216)
+    n := 0
+    for n < len(buf) {
+      r := read(0, addr(buf) + n, len(buf) - n)
+      if r <= 0 { break }
+      n += r
+    }
+    if n == 0 {
+      eprint("tokdigest: no input\n")
+      ret 1
+    }
+    data = sub(buf, 0, n)
+  }
+  // split lines
+  pos := 0
+  for pos < len(data) && g_nlines < g_lines_cap {
+    j := pos
+    for j < len(data) && data[j] != 10 { j += 1 }
+    hi := j
+    if hi > pos && data[hi - 1] == 13 { hi -= 1 }
+    g_l_off[g_nlines] = i32(pos)
+    g_l_len[g_nlines] = i32(hi - pos)
+    g_nlines += 1
+    pos = j + 1
+  }
+  truncated := pos < len(data)
+  // group + error flags; distinct exact error lines tracked
+  err_seen := alloc(i64, 65536)
+  nerr_seen := 0
+  for ln in 0..g_nlines {
+    line := sub(data, i64(g_l_off[ln]), i64(g_l_off[ln]) + i64(g_l_len[ln]))
+    before := g_norm_used
+    nl := normalise(line)
+    norm := sub(g_norm_pool, before, before + nl)
+    g := group_for(norm, ln)
+    if g >= 0 && i64(g_g_first[g]) != ln {
+      // repeat: reclaim normalised copy
+      g_norm_used = before
+    }
+    g_l_group[ln] = i32(g)
+    if is_error_line(line) {
+      g_l_err[ln] = 1
+      g_err_total += 1
+      seen := false
+      for e in 0..nerr_seen {
+        el := err_seen[e]
+        other := sub(data, i64(g_l_off[el]), i64(g_l_off[el]) + i64(g_l_len[el]))
+        if eq(other, line) { seen = true; break }
+      }
+      if !seen {
+        g_err_distinct += 1
+        if nerr_seen < 65536 { err_seen[nerr_seen] = ln; nerr_seen += 1 }
+        g_l_emit[ln] = 2
+      }
+    }
+  }
+  // emit decisions
+  for ln in 0..g_nlines {
+    if ln < head || ln >= g_nlines - tail { g_l_emit[ln] = 1 }
+    g := i64(g_l_group[ln])
+    if g >= 0 && i64(g_g_first[g]) == ln { g_l_emit[ln] = 1 }
+    if g_l_err[ln] != 0 {
+      lo := ln - ctx
+      if lo < 0 { lo = 0 }
+      hi := ln + ctx
+      if hi > g_nlines - 1 { hi = g_nlines - 1 }
+      for k in lo..hi + 1 {
+        if g_l_emit[k] == 0 { g_l_emit[k] = 1 }
+      }
+      if g_l_emit[ln] == 0 { g_l_emit[ln] = 1 }
+    }
+  }
+  emitted := 0
+  for ln in 0..g_nlines { if g_l_emit[ln] != 0 { emitted += 1 } }
+  print("# tokdigest\n")
+  print("lines in: "); print(g_nlines)
+  print("; lines out: "); print(emitted)
+  if g_nlines > 0 {
+    print(" ("); print(emitted * 100 / g_nlines); print("%)")
+  }
+  print("\n")
+  print("distinct patterns: "); print(g_ngroups)
+  print("; error lines: "); print(g_err_total)
+  print(" ("); print(g_err_distinct); print(" distinct, all kept)\n")
+  if truncated { print("note: input truncated at line cap\n") }
+  // top patterns
+  ord := alloc(i64, g_ngroups)
+  for g in 0..g_ngroups { ord[g] = g }
+  msort(ord, 0, g_ngroups)
+  shown := 0
+  for k in 0..g_ngroups {
+    if shown >= top { break }
+    g := ord[k]
+    if g_g_count[g] < 3 { break }
+    if shown == 0 { print("top repeated patterns:\n") }
+    print("  x"); print(i64(g_g_count[g])); print(" lines ")
+    print(i64(g_g_first[g]) + 1); print("-"); print(i64(g_g_last[g]) + 1)
+    print(": ")
+    pat := sub(g_norm_pool, i64(g_g_off[g]), i64(g_g_off[g]) + i64(g_g_len[g]))
+    if len(pat) > 160 { pat = sub(pat, 0, 160) }
+    print(pat); print("\n")
+    shown += 1
+  }
+  print("---\n")
+  ln := 0
+  for ln < g_nlines {
+    if g_l_emit[ln] == 0 { ln += 1; continue }
+    line := sub(data, i64(g_l_off[ln]), i64(g_l_off[ln]) + i64(g_l_len[ln]))
+    print(ln + 1); print(": "); print(line)
+    g := i64(g_l_group[ln])
+    if g >= 0 && g_g_count[g] > 1 && i64(g_g_first[g]) == ln {
+      // consecutive run length
+      run := 1
+      for ln + run < g_nlines && i64(g_l_group[ln + run]) == g { run += 1 }
+      if run > 1 {
+        print("  [x"); print(run); print(" consecutive]")
+      } else {
+        print("  [x"); print(i64(g_g_count[g])); print(" total, last line ")
+        print(i64(g_g_last[g]) + 1); print("]")
+      }
+    }
+    print("\n")
+    ln += 1
+  }
+  ret 0
+}

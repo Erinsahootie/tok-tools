@@ -1,0 +1,7 @@
+tokpack
+tokindex
+tokdigest
+*.elf
+*.s
+*.o
+__pycache__/

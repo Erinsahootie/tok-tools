@@ -1,0 +1,760 @@
+// ---- shared core (duplicated in each tool: Tok has no imports) ----
+// Directory walking reaches libc through extern fn. Pointers cross
+// as i64 + addr(): a []u8 parameter would cross as (ptr, len) and
+// shift every following C argument.
+extern fn opendir(path:i64) -> i64 !io
+extern fn readdir(d:i64) -> i64 !io
+extern fn closedir(d:i64) -> i32 !io
+extern fn lstat(path:i64, buf:i64) -> i32 !io
+extern fn memcpy(dst:i64, src:i64, n:i64) -> i64
+
+g_max_file := 2097152
+g_files_cap := 60000
+g_path_pool := alloc(u8, 4194304)
+g_path_used := 0
+g_f_off := alloc(i64, 60000)
+g_f_len := alloc(i64, 60000)
+g_f_size := alloc(i64, 60000)
+g_f_ord := alloc(i64, 60000)
+g_nfiles := 0
+g_skipped := 0
+g_ig_pool := alloc(u8, 262144)
+g_ig_used := 0
+g_ig_off := alloc(i64, 512)
+g_ig_len := alloc(i64, 512)
+g_nig := 0
+g_line_off := alloc(i64, 300000)
+g_line_len := alloc(i64, 300000)
+g_nlines := 0
+g_sort_tmp := alloc(i64, 262144)
+g_parse_ok := false
+
+fn lower(c:u8) -> u8 {
+  if c >= 'A' && c <= 'Z' { ret c + 32 }
+  ret c
+}
+fn is_alpha(c:u8) -> bool {
+  ret (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+fn is_digit(c:u8) -> bool { ret c >= '0' && c <= '9' }
+fn is_ident(c:u8) -> bool { ret is_alpha(c) || is_digit(c) }
+fn eq(a:[]u8, b:[]u8) -> bool {
+  if len(a) != len(b) { ret false }
+  for i in 0..len(a) { if a[i] != b[i] { ret false } }
+  ret true
+}
+fn eq_ci(a:[]u8, b:[]u8) -> bool {
+  if len(a) != len(b) { ret false }
+  for i in 0..len(a) { if lower(a[i]) != lower(b[i]) { ret false } }
+  ret true
+}
+fn starts_ci(a:[]u8, pre:[]u8) -> bool {
+  if len(a) < len(pre) { ret false }
+  ret eq_ci(sub(a, 0, len(pre)), pre)
+}
+fn ends_ci(a:[]u8, suf:[]u8) -> bool {
+  if len(a) < len(suf) { ret false }
+  ret eq_ci(sub(a, len(a) - len(suf), len(a)), suf)
+}
+fn contains_ci(a:[]u8, term:[]u8) -> bool { ret count_ci(a, term) > 0 }
+fn count_ci(a:[]u8, term:[]u8) -> i64 {
+  if len(term) == 0 || len(term) > len(a) { ret 0 }
+  n := 0
+  i := 0
+  for i + len(term) <= len(a) {
+    hit := true
+    for j in 0..len(term) {
+      if lower(a[i + j]) != lower(term[j]) { hit = false; break }
+    }
+    if hit { n += 1; i += len(term) } else { i += 1 }
+  }
+  ret n
+}
+fn trim_lo(a:[]u8) -> i64 {
+  i := 0
+  for i < len(a) && (a[i] == ' ' || a[i] == 9) { i += 1 }
+  ret i
+}
+fn parse_i64(a:[]u8) -> i64 {
+  g_parse_ok = false
+  if len(a) == 0 { ret 0 }
+  i := 0
+  neg := false
+  if a[0] == '-' { neg = true; i = 1 }
+  if i >= len(a) { ret 0 }
+  n := 0
+  for i < len(a) {
+    if !is_digit(a[i]) { ret 0 }
+    n = n * 10 + i64(a[i] - '0')
+    i += 1
+  }
+  g_parse_ok = true
+  if neg { ret 0 - n }
+  ret n
+}
+// Token estimate: one token per identifier/number run and one per
+// punctuation byte; whitespace free. Calibrated in README.
+fn token_est(a:[]u8) -> i64 {
+  n := 0
+  i := 0
+  for i < len(a) {
+    c := a[i]
+    if is_ident(c) {
+      n += 1
+      for i < len(a) && is_ident(a[i]) { i += 1 }
+    } else if c == ' ' || c == 9 || c == 10 || c == 13 {
+      i += 1
+    } else {
+      n += 1
+      i += 1
+    }
+  }
+  ret n
+}
+fn hash_str(a:[]u8, cap:i64) -> i64 {
+  h := 5381 % cap
+  for i in 0..len(a) { h = (h * 131 + i64(a[i])) % cap }
+  ret h
+}
+fn basename(a:[]u8) -> []u8 {
+  i := len(a) - 1
+  for i >= 0 {
+    if a[i] == '/' { ret sub(a, i + 1, len(a)) }
+    i -= 1
+  }
+  ret a
+}
+fn pool_copy(pool:[]u8, used:i64, a:[]u8) -> i64 {
+  if used + len(a) > len(pool) { ret -1 }
+  for i in 0..len(a) { pool[used + i] = a[i] }
+  ret used
+}
+fn file_path(logical:i64) -> []u8 {
+  p := g_f_ord[logical]
+  ret sub(g_path_pool, g_f_off[p], g_f_off[p] + g_f_len[p])
+}
+fn is_skip_dir(name:[]u8) -> bool {
+  if eq(name, ".git") || eq(name, ".hg") || eq(name, ".svn") { ret true }
+  if eq(name, "target") || eq(name, "build") || eq(name, "node_modules") { ret true }
+  if eq(name, "__pycache__") || eq(name, "dist") || eq(name, ".next") { ret true }
+  if eq(name, "vendor") || eq(name, "coverage") || eq(name, ".cache") { ret true }
+  ret false
+}
+fn is_text_file(path:[]u8) -> bool {
+  b := basename(path)
+  if eq(b, "README") || eq(b, "LICENSE") || eq(b, "Makefile") { ret true }
+  if eq(b, "Dockerfile") || eq(b, ".gitignore") || eq(b, "CHANGELOG") { ret true }
+  exts := ".tok .rs .py .c .h .cc .cpp .hpp .js .ts .tsx .jsx .java .go .rb .sh .md .txt .toml .json .yaml .yml .html .css .s .asm .zig .lua .pl .php .swift .kt .scala .hs .ml .ex .erl .clj .vim .el .lisp .r .jl .nim .cr .d .pas .f90 .cmake .mk .cfg .ini .env.example"
+  i := 0
+  for i < len(exts) {
+    j := i
+    for j < len(exts) && exts[j] != ' ' { j += 1 }
+    if ends_ci(b, sub(exts, i, j)) { ret true }
+    i = j + 1
+  }
+  ret false
+}
+fn glob_match(pat:[]u8, a:[]u8) -> bool {
+  // one '*' wildcard: prefix + suffix
+  star := -1
+  for i in 0..len(pat) { if pat[i] == '*' { star = i; break } }
+  if star < 0 { ret eq_ci(pat, a) }
+  pre := sub(pat, 0, star)
+  suf := sub(pat, star + 1, len(pat))
+  if len(a) < len(pre) + len(suf) { ret false }
+  ret starts_ci(a, pre) && ends_ci(a, suf)
+}
+fn ignored(path:[]u8) -> bool {
+  b := basename(path)
+  for i in 0..g_nig {
+    pat := sub(g_ig_pool, g_ig_off[i], g_ig_off[i] + g_ig_len[i])
+    if glob_match(pat, b) { ret true }
+    if glob_match(pat, path) { ret true }
+    if contains_ci(path, pat) && len(pat) > 2 { ret true }
+  }
+  ret false
+}
+fn load_gitignore(root:[]u8) !io {
+  buf := alloc(u8, len(root) + 16)
+  for i in 0..len(root) { buf[i] = root[i] }
+  suf := "/.gitignore"
+  if len(root) > 0 && root[len(root) - 1] == '/' { suf = ".gitignore" }
+  for i in 0..len(suf) { buf[len(root) + i] = suf[i] }
+  data := readfile(sub(buf, 0, len(root) + len(suf)))
+  if len(data) == 0 { ret; }
+  i := 0
+  for i < len(data) {
+    j := i
+    for j < len(data) && data[j] != 10 { j += 1 }
+    lo := i
+    hi := j
+    for lo < hi && (data[lo] == ' ' || data[lo] == 9) { lo += 1 }
+    for hi > lo && (data[hi - 1] == ' ' || data[hi - 1] == 9 || data[hi - 1] == 13) { hi -= 1 }
+    if hi > lo && data[lo] != '#' && data[lo] != '!' && g_nig < 512 {
+      if data[hi - 1] == '/' { hi -= 1 }
+      if data[lo] == '/' { lo += 1 }
+      if hi > lo {
+        off := pool_copy(g_ig_pool, g_ig_used, sub(data, lo, hi))
+        if off >= 0 {
+          g_ig_off[g_nig] = off
+          g_ig_len[g_nig] = hi - lo
+          g_ig_used += hi - lo
+          g_nig += 1
+        }
+      }
+    }
+    i = j + 1
+  }
+}
+fn add_file(path:[]u8, size:i64) {
+  if g_nfiles >= g_files_cap { g_skipped += 1; ret; }
+  off := pool_copy(g_path_pool, g_path_used, path)
+  if off < 0 { g_skipped += 1; ret; }
+  g_f_off[g_nfiles] = off
+  g_f_len[g_nfiles] = len(path)
+  g_f_size[g_nfiles] = size
+  g_path_used += len(path)
+  g_nfiles += 1
+}
+fn stat_field(st:[]u8, off:i64, bytes:i64) -> i64 {
+  v := 0
+  mult := 1
+  for i in 0..bytes {
+    v += i64(st[off + i]) * mult
+    mult *= 256
+  }
+  ret v
+}
+// dir must point at NUL-terminated bytes (byte at len(dir) is 0).
+fn walk_dir(dir:[]u8, depth:i64) !io {
+  if depth > 40 { ret; }
+  mark := arena_mark()
+  d := opendir(addr(dir))
+  if d == 0 { arena_reset(mark); ret; }
+  namebuf := alloc(u8, 512)
+  for true {
+    e := readdir(d)
+    if e == 0 { break }
+    // glibc dirent: d_type at 18, d_name at 19 (Linux x86-64)
+    memcpy(addr(namebuf), e + 18, 400)
+    dtype := i64(namebuf[0])
+    nl := 0
+    for nl < 255 && namebuf[1 + nl] != 0 { nl += 1 }
+    name := sub(namebuf, 1, 1 + nl)
+    if eq(name, ".") || eq(name, "..") { continue }
+    emark := arena_mark()
+    child := alloc(u8, len(dir) + nl + 2)
+    cn := 0
+    for i in 0..len(dir) { child[cn] = dir[i]; cn += 1 }
+    if cn > 0 && child[cn - 1] != '/' { child[cn] = '/'; cn += 1 }
+    for i in 0..nl { child[cn] = name[i]; cn += 1 }
+    child[cn] = 0
+    cpath := sub(child, 0, cn)
+    st := alloc(u8, 256)
+    if lstat(addr(cpath), addr(st)) != 0 {
+      g_skipped += 1
+      arena_reset(emark)
+      continue
+    }
+    mode := stat_field(st, 24, 4)
+    ftype := (mode % 65536) / 4096
+    size := stat_field(st, 48, 8)
+    if ftype == 4 {
+      if is_skip_dir(name) || ignored(cpath) {
+        g_skipped += 1
+      } else {
+        walk_dir(cpath, depth + 1)
+      }
+    } else if ftype == 8 {
+      if size > g_max_file || !is_text_file(cpath) || ignored(cpath) {
+        g_skipped += 1
+      } else {
+        add_file(cpath, size)
+      }
+    } else {
+      g_skipped += 1
+    }
+    arena_reset(emark)
+  }
+  closedir(d)
+  arena_reset(mark)
+}
+fn cmp_str(a:[]u8, b:[]u8) -> i64 {
+  n := len(a)
+  if len(b) < n { n = len(b) }
+  for i in 0..n {
+    if a[i] != b[i] {
+      if a[i] < b[i] { ret -1 }
+      ret 1
+    }
+  }
+  if len(a) < len(b) { ret -1 }
+  if len(a) > len(b) { ret 1 }
+  ret 0
+}
+// merge sort indices in ord[lo..hi) using cmp_idx (tool-defined)
+fn msort(ord:[]i64, lo:i64, hi:i64) {
+  if hi - lo < 2 { ret; }
+  mid := (lo + hi) / 2
+  msort(ord, lo, mid)
+  msort(ord, mid, hi)
+  i := lo
+  j := mid
+  k := lo
+  for i < mid && j < hi {
+    if cmp_idx(ord[i], ord[j]) <= 0 {
+      g_sort_tmp[k] = ord[i]; i += 1
+    } else {
+      g_sort_tmp[k] = ord[j]; j += 1
+    }
+    k += 1
+  }
+  for i < mid { g_sort_tmp[k] = ord[i]; i += 1; k += 1 }
+  for j < hi { g_sort_tmp[k] = ord[j]; j += 1; k += 1 }
+  for t in lo..hi { ord[t] = g_sort_tmp[t] }
+}
+g_sort_mode := 0
+fn sort_files() {
+  for i in 0..g_nfiles { g_f_ord[i] = i }
+  g_sort_mode = 0
+  msort(g_f_ord, 0, g_nfiles)
+}
+fn walk_root(root:[]u8) -> bool !io {
+  mark := arena_mark()
+  buf := alloc(u8, len(root) + 2)
+  for i in 0..len(root) { buf[i] = root[i] }
+  buf[len(root)] = 0
+  r := sub(buf, 0, len(root))
+  st := alloc(u8, 256)
+  if lstat(addr(r), addr(st)) != 0 { arena_reset(mark); ret false }
+  load_gitignore(r)
+  mode := stat_field(st, 24, 4)
+  ftype := (mode % 65536) / 4096
+  if ftype == 8 {
+    if is_text_file(r) { add_file(r, stat_field(st, 48, 8)) }
+  } else if ftype == 4 {
+    walk_dir(r, 0)
+  } else {
+    arena_reset(mark)
+    ret false
+  }
+  arena_reset(mark)
+  sort_files()
+  ret true
+}
+fn split_lines(data:[]u8) -> i64 {
+  g_nlines = 0
+  i := 0
+  for i < len(data) && g_nlines < 300000 {
+    j := i
+    for j < len(data) && data[j] != 10 { j += 1 }
+    hi := j
+    if hi > i && data[hi - 1] == 13 { hi -= 1 }
+    g_line_off[g_nlines] = i
+    g_line_len[g_nlines] = hi - i
+    g_nlines += 1
+    i = j + 1
+  }
+  ret g_nlines
+}
+fn line_at(data:[]u8, i:i64) -> []u8 {
+  ret sub(data, g_line_off[i], g_line_off[i] + g_line_len[i])
+}
+fn is_binary(data:[]u8) -> bool {
+  n := len(data)
+  if n > 8192 { n = 8192 }
+  for i in 0..n { if data[i] == 0 { ret true } }
+  ret false
+}
+fn print_n(n:i64) !io { print(n) }
+fn selftest_core() -> i64 !io {
+  fails := 0
+  if token_est("fn main() { ret 42 }") != 8 { fails += 1; eprint("FAIL token_est\n") }
+  if !contains_ci("Arena Exhausted", "arena") { fails += 1; eprint("FAIL contains_ci\n") }
+  if count_ci("tok tok TOK", "tok") != 3 { fails += 1; eprint("FAIL count_ci\n") }
+  if parse_i64("-123") != -123 || !g_parse_ok { fails += 1; eprint("FAIL parse_i64\n") }
+  if !glob_match("*.o", "x.o") || glob_match("*.o", "x.rs") { fails += 1; eprint("FAIL glob\n") }
+  if !is_text_file("a/b.rs") || is_text_file("a/b.png") { fails += 1; eprint("FAIL text ext\n") }
+  ret fails
+}
+// tokindex — codebase symbol indexer for AI readers, in Tok.
+// Heuristic textual parsing (not a compiler front-end): definitions
+// and identifier references for Tok/Rust/Python/C/JS and friends.
+
+g_name_pool := alloc(u8, 8388608)
+g_name_used := 0
+g_sym_cap := 262144
+g_s_off := alloc(i64, 262144)
+g_s_len := alloc(i64, 262144)
+g_s_kind := alloc(i64, 262144)
+g_s_file := alloc(i64, 262144)
+g_s_line := alloc(i64, 262144)
+g_s_col := alloc(i64, 262144)
+g_s_next := alloc(i64, 262144)
+g_nsyms := 0
+g_hash_cap := 524288
+g_hash := alloc(i64, 524288)
+g_ref_cap := 1000000
+g_r_def := alloc(i32, 1000000)
+g_r_file := alloc(i32, 1000000)
+g_r_line := alloc(i32, 1000000)
+g_r_caller := alloc(i32, 1000000)
+g_nrefs := 0
+g_total_lines := 0
+g_scanned := 0
+g_ex_kind := 0
+g_ex_off := 0
+g_ex_len := 0
+g_visited := alloc(u8, 262144)
+
+// kinds: 1 fn 2 struct 3 enum 4 trait 5 type 6 class 7 impl 8 const
+fn kind_name(k:i64) -> []u8 {
+  if k == 1 { ret "fn" }
+  if k == 2 { ret "struct" }
+  if k == 3 { ret "enum" }
+  if k == 4 { ret "trait" }
+  if k == 5 { ret "type" }
+  if k == 6 { ret "class" }
+  if k == 7 { ret "impl" }
+  ret "const"
+}
+fn cmp_idx(a:i64, b:i64) -> i64 {
+  pa := sub(g_path_pool, g_f_off[a], g_f_off[a] + g_f_len[a])
+  pb := sub(g_path_pool, g_f_off[b], g_f_off[b] + g_f_len[b])
+  ret cmp_str(pa, pb)
+}
+fn ident_at(s:[]u8, pos:i64) -> i64 {
+  if pos >= len(s) || !is_alpha(s[pos]) { ret 0 }
+  j := pos
+  for j < len(s) && is_ident(s[j]) { j += 1 }
+  ret j - pos
+}
+// Try keyword patterns; on hit set g_ex_* (offset within line).
+fn try_kw(s:[]u8, base:i64, kw:[]u8, kind:i64) -> bool {
+  if !starts_ci(s, kw) { ret false }
+  if len(s) <= len(kw) { ret false }
+  if s[len(kw)] != ' ' && s[len(kw)] != 9 { ret false }
+  pos := len(kw)
+  for pos < len(s) && s[pos] == ' ' { pos += 1 }
+  // Rust generics/impl: skip <...> crudely
+  n := ident_at(s, pos)
+  if n == 0 { ret false }
+  after := pos + n
+  for after < len(s) && s[after] == ' ' { after += 1 }
+  if after < len(s) {
+    c := s[after]
+    if c != '(' && c != '<' && c != '{' && c != ':' && c != ';' && c != '=' {
+      ret false
+    }
+  }
+  g_ex_kind = kind
+  g_ex_off = base + pos
+  g_ex_len = n
+  ret true
+}
+fn extract_def(line:[]u8) -> bool {
+  lo := trim_lo(line)
+  s := sub(line, lo, len(line))
+  if len(s) < 3 { ret false }
+  if starts_ci(s, "//") || starts_ci(s, "#") { ret false }
+  if try_kw(s, lo, "pub async fn", 1) { ret true }
+  if try_kw(s, lo, "async fn", 1) { ret true }
+  if try_kw(s, lo, "pub fn", 1) { ret true }
+  if try_kw(s, lo, "extern fn", 1) { ret true }
+  if try_kw(s, lo, "fn", 1) { ret true }
+  if try_kw(s, lo, "pub struct", 2) { ret true }
+  if try_kw(s, lo, "struct", 2) { ret true }
+  if try_kw(s, lo, "pub enum", 3) { ret true }
+  if try_kw(s, lo, "enum", 3) { ret true }
+  if try_kw(s, lo, "pub trait", 4) { ret true }
+  if try_kw(s, lo, "trait", 4) { ret true }
+  if try_kw(s, lo, "pub type", 5) { ret true }
+  if try_kw(s, lo, "type", 5) { ret true }
+  if try_kw(s, lo, "impl", 7) { ret true }
+  if try_kw(s, lo, "class", 6) { ret true }
+  if try_kw(s, lo, "export class", 6) { ret true }
+  if try_kw(s, lo, "export function", 1) { ret true }
+  if try_kw(s, lo, "function", 1) { ret true }
+  if try_kw(s, lo, "func", 1) { ret true }
+  if try_kw(s, lo, "def", 1) { ret true }
+  if try_kw(s, lo, "pub const", 8) { ret true }
+  if try_kw(s, lo, "const", 8) { ret true }
+  // C-like definition at column 0: type name(args) {  (or next line {)
+  if lo == 0 && contains_ci(s, "(") && contains_ci(s, ")") && contains_ci(s, "{") {
+    if contains_ci(s, ";") { ret false }
+    // find '(' then identifier immediately before it
+    p := 0
+    for p < len(s) && s[p] != '(' { p += 1 }
+    e := p
+    for e > 0 && s[e - 1] == ' ' { e -= 1 }
+    b := e
+    for b > 0 && is_ident(s[b - 1]) { b -= 1 }
+    if e > b && b > 0 {
+      name := sub(s, b, e)
+      if eq(name, "if") || eq(name, "for") || eq(name, "while") { ret false }
+      if eq(name, "return") || eq(name, "sizeof") || eq(name, "switch") { ret false }
+      g_ex_kind = 1
+      g_ex_off = b
+      g_ex_len = e - b
+      ret true
+    }
+  }
+  ret false
+}
+fn sym_name(i:i64) -> []u8 {
+  ret sub(g_name_pool, g_s_off[i], g_s_off[i] + g_s_len[i])
+}
+fn add_symbol(name:[]u8, kind:i64, file:i64, line:i64, col:i64) {
+  if g_nsyms >= g_sym_cap { ret; }
+  off := pool_copy(g_name_pool, g_name_used, name)
+  if off < 0 { ret; }
+  g_name_used += len(name)
+  i := g_nsyms
+  g_s_off[i] = off
+  g_s_len[i] = len(name)
+  g_s_kind[i] = kind
+  g_s_file[i] = file
+  g_s_line[i] = line
+  g_s_col[i] = col
+  bucket := hash_str(name, g_hash_cap)
+  g_s_next[i] = g_hash[bucket] - 1
+  g_hash[bucket] = i + 1
+  g_nsyms += 1
+}
+fn scan_defs(fi:i64) !io {
+  mark := arena_mark()
+  data := readfile(file_path(fi))
+  if len(data) == 0 || is_binary(data) { arena_reset(mark); ret; }
+  g_scanned += 1
+  n := split_lines(data)
+  g_total_lines += n
+  for ln in 0..n {
+    line := line_at(data, ln)
+    if extract_def(line) {
+      add_symbol(sub(line, g_ex_off, g_ex_off + g_ex_len), g_ex_kind, fi, ln, g_ex_off)
+    }
+  }
+  arena_reset(mark)
+}
+fn is_keyword(w:[]u8) -> bool {
+  if eq(w, "if") || eq(w, "else") || eq(w, "for") || eq(w, "while") { ret true }
+  if eq(w, "ret") || eq(w, "return") || eq(w, "fn") || eq(w, "let") { ret true }
+  if eq(w, "mut") || eq(w, "pub") || eq(w, "struct") || eq(w, "enum") { ret true }
+  if eq(w, "impl") || eq(w, "trait") || eq(w, "match") || eq(w, "in") { ret true }
+  if eq(w, "true") || eq(w, "false") || eq(w, "self") || eq(w, "Self") { ret true }
+  if eq(w, "print") || eq(w, "len") || eq(w, "alloc") || eq(w, "sub") { ret true }
+  ret false
+}
+fn add_ref(def:i64, file:i64, line:i64, caller:i64) {
+  if g_nrefs >= g_ref_cap { ret; }
+  g_r_def[g_nrefs] = i32(def)
+  g_r_file[g_nrefs] = i32(file)
+  g_r_line[g_nrefs] = i32(line)
+  g_r_caller[g_nrefs] = i32(caller)
+  g_nrefs += 1
+}
+fn record_ref(name:[]u8, file:i64, line:i64, col:i64, caller:i64) {
+  if is_keyword(name) { ret; }
+  bucket := hash_str(name, g_hash_cap)
+  i := g_hash[bucket] - 1
+  same_file := -1
+  total := 0
+  for i >= 0 {
+    if eq(sym_name(i), name) {
+      total += 1
+      if g_s_file[i] == file { same_file = i }
+    }
+    i = g_s_next[i]
+  }
+  if total == 0 { ret; }
+  if same_file >= 0 {
+    if g_s_line[same_file] == line && g_s_col[same_file] == col { ret; }
+    add_ref(same_file, file, line, caller)
+    ret;
+  }
+  i = g_hash[bucket] - 1
+  added := 0
+  for i >= 0 && added < 8 {
+    if eq(sym_name(i), name) {
+      if !(g_s_file[i] == file && g_s_line[i] == line && g_s_col[i] == col) {
+        add_ref(i, file, line, caller)
+        added += 1
+      }
+    }
+    i = g_s_next[i]
+  }
+}
+fn scan_refs(fi:i64) !io {
+  mark := arena_mark()
+  data := readfile(file_path(fi))
+  if len(data) == 0 || is_binary(data) { arena_reset(mark); ret; }
+  n := split_lines(data)
+  // symbols of this file are in line order; track enclosing def
+  sym_ptr := 0
+  for sym_ptr < g_nsyms && g_s_file[sym_ptr] < fi { sym_ptr += 1 }
+  caller := -1
+  for ln in 0..n {
+    for sym_ptr < g_nsyms && g_s_file[sym_ptr] == fi && g_s_line[sym_ptr] <= ln {
+      if g_s_kind[sym_ptr] == 1 || g_s_kind[sym_ptr] == 7 {
+        caller = sym_ptr
+      }
+      sym_ptr += 1
+    }
+    line := line_at(data, ln)
+    i := 0
+    for i < len(line) {
+      c := line[i]
+      if c == '/' && i + 1 < len(line) && line[i + 1] == '/' { break }
+      if c == '"' {
+        i += 1
+        for i < len(line) && line[i] != '"' {
+          if line[i] == 92 { i += 1 }
+          i += 1
+        }
+        i += 1
+        continue
+      }
+      if is_alpha(c) {
+        j := i
+        for j < len(line) && is_ident(line[j]) { j += 1 }
+        record_ref(sub(line, i, j), fi, ln, i, caller)
+        i = j
+      } else {
+        i += 1
+      }
+    }
+  }
+  arena_reset(mark)
+}
+fn build_index() !io {
+  for fi in 0..g_nfiles { scan_defs(fi) }
+  for fi in 0..g_nfiles { scan_refs(fi) }
+}
+fn print_sym(i:i64) !io {
+  print(kind_name(g_s_kind[i])); print(" "); print(sym_name(i))
+  print(" "); print(file_path(g_s_file[i])); print(":"); print(g_s_line[i] + 1)
+  print("\n")
+}
+fn usage() !io {
+  eprint("usage: tokindex <dir> <def|refs|callers|blast|stats> [name] [--depth N]\n")
+  eprint("       tokindex --selftest | --help\n")
+}
+fn main() -> i64 !io {
+  if nargs() >= 2 && eq(arg(1), "--help") { usage(); ret 0 }
+  if nargs() >= 2 && eq(arg(1), "--selftest") {
+    fails := selftest_core()
+    if !extract_def("pub fn arena_reset(mark:i64) {") { fails += 1; eprint("FAIL extract fn\n") }
+    if extract_def("    let x = compute(y)") { fails += 1; eprint("FAIL extract call\n") }
+    if !extract_def("def digest_log(lines):") { fails += 1; eprint("FAIL extract def\n") }
+    if !extract_def("int main(void) {") { fails += 1; eprint("FAIL extract c\n") }
+    if fails == 0 { print("selftest: all passed\n"); ret 0 }
+    ret 1
+  }
+  if nargs() < 3 { usage(); ret 2 }
+  root := arg(1)
+  cmd := arg(2)
+  name := alloc(u8, 0)
+  depth := 3
+  i := 3
+  for i < nargs() {
+    a := arg(i)
+    if eq(a, "--depth") {
+      if i + 1 >= nargs() { usage(); ret 2 }
+      depth = parse_i64(arg(i + 1))
+      if !g_parse_ok || depth < 1 || depth > 10 { eprint("tokindex: --depth 1..10\n"); ret 2 }
+      i += 2
+    } else {
+      name = a
+      i += 1
+    }
+  }
+  if !eq(cmd, "stats") && len(name) == 0 { usage(); ret 2 }
+  if !walk_root(root) {
+    eprint("tokindex: cannot read "); eprint(root); eprint("\n")
+    ret 1
+  }
+  build_index()
+  if eq(cmd, "stats") {
+    print("files: "); print(g_scanned); print(" scanned, ")
+    print(g_skipped); print(" skipped\n")
+    print("lines: "); print(g_total_lines); print("\n")
+    print("symbols: "); print(g_nsyms); print("\n")
+    print("references: "); print(g_nrefs); print("\n")
+    ret 0
+  }
+  found := 0
+  if eq(cmd, "def") {
+    for s in 0..g_nsyms {
+      if eq(sym_name(s), name) { print_sym(s); found += 1 }
+    }
+  } else if eq(cmd, "refs") {
+    for r in 0..g_nrefs {
+      if eq(sym_name(i64(g_r_def[r])), name) {
+        print(file_path(i64(g_r_file[r]))); print(":"); print(i64(g_r_line[r]) + 1)
+        print(" in ")
+        if g_r_caller[r] >= 0 { print(sym_name(i64(g_r_caller[r]))) } else { print("-") }
+        print("\n")
+        found += 1
+      }
+    }
+  } else if eq(cmd, "callers") {
+    for r in 0..g_nrefs {
+      if eq(sym_name(i64(g_r_def[r])), name) && g_r_caller[r] >= 0 {
+        c := i64(g_r_caller[r])
+        if g_visited[c] == 0 {
+          g_visited[c] = 1
+          print_sym(c)
+          found += 1
+        }
+      }
+    }
+  } else if eq(cmd, "blast") {
+    frontier := alloc(i64, 65536)
+    nextf := alloc(i64, 65536)
+    nf := 0
+    for s in 0..g_nsyms {
+      if eq(sym_name(s), name) && nf < 65536 {
+        frontier[nf] = s
+        nf += 1
+        g_visited[s] = 1
+        found += 1
+      }
+    }
+    if found == 0 {
+      eprint("tokindex: no symbol named "); eprint(name); eprint("\n")
+      ret 1
+    }
+    d := 1
+    for d <= depth && nf > 0 {
+      nn := 0
+      for r in 0..g_nrefs {
+        if g_r_caller[r] < 0 { continue }
+        c := i64(g_r_caller[r])
+        if g_visited[c] != 0 { continue }
+        hit := false
+        for f in 0..nf {
+          if i64(g_r_def[r]) == frontier[f] { hit = true; break }
+        }
+        if hit {
+          g_visited[c] = 1
+          print("depth "); print(d); print(" ")
+          print_sym(c)
+          if nn < 65536 { nextf[nn] = c; nn += 1 }
+        }
+      }
+      for f in 0..nn { frontier[f] = nextf[f] }
+      nf = nn
+      d += 1
+    }
+    ret 0
+  } else {
+    eprint("tokindex: unknown command "); eprint(cmd); eprint("\n")
+    usage()
+    ret 2
+  }
+  if found == 0 {
+    eprint("tokindex: no symbol named "); eprint(name); eprint("\n")
+    ret 1
+  }
+  ret 0
+}

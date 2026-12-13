@@ -1,0 +1,66 @@
+# tok-tools — AI tools written in Tok
+
+Three tools an AI reaches for daily, written in
+[Tok](../tok-lang) itself: few tokens, no undefined behaviour,
+effects in signatures, predictable assembly. MIT licence.
+
+| Tool | Source | What it does |
+|---|---|---|
+| **tokpack** | `pack.tok` | Context packer: highest-value slices of a repo under a token budget |
+| **tokindex** | `index.tok` | Codebase indexer: definitions, references, callers, blast radius |
+| **tokdigest** | `digest.tok` | Log digester: collapse repeats, keep every distinct error |
+
+Per-tool docs: [tokpack](tokpack.md) · [tokindex](tokindex.md) ·
+[tokdigest](tokdigest.md).
+
+## Build
+
+Needs `../tok-lang` beside this repo (override with `TOK_LANG=`),
+Python 3, and clang.
+
+```sh
+./build.sh              # tokc.py compiles all three
+./build.sh --selfhost   # self-hosted Tok compiler compiles all three
+./tokpack --selftest && ./tokindex --selftest && ./tokdigest --selftest
+python3 tests/run_tests.py   # 26 integration checks
+```
+
+Binaries are x86-64 Linux, ~35–55 KB. Directory walking reaches
+libc (`opendir`/`readdir`/`lstat`) through Tok's `extern fn` —
+no language extension was needed, so tok-lang and its bootstrap
+fixpoint are untouched. Pointers cross as `i64` + `addr()`; a
+`[]u8` parameter would cross as (ptr, len) and shift C arguments.
+
+Tok has no imports, so the shared core (walking, string helpers,
+sorting) is duplicated in `pack.tok` and `index.tok`; `digest.tok`
+carries a smaller subset. That is the honest current reality.
+
+## Proof (measured in the sandbox, 2026-12-13)
+
+- **tokpack** on risky's crates, query `pmp page table walk smepmp`,
+  budget 4000: used 3987 tokens of a 747,362-token repo (<1%,
+  ~187× compression), 5 chunks, top hit `rv-core/src/csr.rs`
+  PMP code, 0.37 s. On tok-lang, `arena reset exhausted`,
+  budget 3000: used 2964 of 112,898 (2%), SPEC arena section and
+  both compilers' arena code included. Same input → byte-identical
+  pack (tested).
+- **tokindex** on risky's crates: 64 files, 76,108 lines, 3,454
+  symbols, 70,740 references in ~0.35 s; `blast step` lists its
+  callers (`run`, the chain tests, …). On tok-lang: 367 symbols,
+  5,942 references.
+- **tokdigest** on a synthetic 50,000-line log with 10 planted
+  distinct errors: 340 lines out, all 10 planted errors present,
+  0.95 s. Also reads stdin.
+
+## Shared limits
+
+- Text files only (extension whitelist + binary sniff), files
+  over 2 MiB skipped by pack/index (`--max-file-bytes` on pack),
+  symlinks not followed, `.git`/`target`/`build`/`node_modules`
+  and friends skipped, root `.gitignore` honoured basically
+  (simple patterns and one `*`; no negation, no nested files).
+- Heuristic parsing, not compiler front-ends: see per-tool docs
+  for false-positive/negative shapes.
+- Caps are fixed arenas: 60k files, 262k chunks/symbols, 1M
+  references, 600k log lines, 16 MiB stdin. Beyond a cap the
+  tool truncates/skips and says so where it can.

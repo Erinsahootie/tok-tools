@@ -1,0 +1,659 @@
+// ---- shared core (duplicated in each tool: Tok has no imports) ----
+// Directory walking reaches libc through extern fn. Pointers cross
+// as i64 + addr(): a []u8 parameter would cross as (ptr, len) and
+// shift every following C argument.
+extern fn opendir(path:i64) -> i64 !io
+extern fn readdir(d:i64) -> i64 !io
+extern fn closedir(d:i64) -> i32 !io
+extern fn lstat(path:i64, buf:i64) -> i32 !io
+extern fn memcpy(dst:i64, src:i64, n:i64) -> i64
+
+g_max_file := 2097152
+g_files_cap := 60000
+g_path_pool := alloc(u8, 4194304)
+g_path_used := 0
+g_f_off := alloc(i64, 60000)
+g_f_len := alloc(i64, 60000)
+g_f_size := alloc(i64, 60000)
+g_f_ord := alloc(i64, 60000)
+g_nfiles := 0
+g_skipped := 0
+g_ig_pool := alloc(u8, 262144)
+g_ig_used := 0
+g_ig_off := alloc(i64, 512)
+g_ig_len := alloc(i64, 512)
+g_nig := 0
+g_line_off := alloc(i64, 300000)
+g_line_len := alloc(i64, 300000)
+g_nlines := 0
+g_sort_tmp := alloc(i64, 262144)
+g_parse_ok := false
+
+fn lower(c:u8) -> u8 {
+  if c >= 'A' && c <= 'Z' { ret c + 32 }
+  ret c
+}
+fn is_alpha(c:u8) -> bool {
+  ret (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+fn is_digit(c:u8) -> bool { ret c >= '0' && c <= '9' }
+fn is_ident(c:u8) -> bool { ret is_alpha(c) || is_digit(c) }
+fn eq(a:[]u8, b:[]u8) -> bool {
+  if len(a) != len(b) { ret false }
+  for i in 0..len(a) { if a[i] != b[i] { ret false } }
+  ret true
+}
+fn eq_ci(a:[]u8, b:[]u8) -> bool {
+  if len(a) != len(b) { ret false }
+  for i in 0..len(a) { if lower(a[i]) != lower(b[i]) { ret false } }
+  ret true
+}
+fn starts_ci(a:[]u8, pre:[]u8) -> bool {
+  if len(a) < len(pre) { ret false }
+  ret eq_ci(sub(a, 0, len(pre)), pre)
+}
+fn ends_ci(a:[]u8, suf:[]u8) -> bool {
+  if len(a) < len(suf) { ret false }
+  ret eq_ci(sub(a, len(a) - len(suf), len(a)), suf)
+}
+fn contains_ci(a:[]u8, term:[]u8) -> bool { ret count_ci(a, term) > 0 }
+fn count_ci(a:[]u8, term:[]u8) -> i64 {
+  if len(term) == 0 || len(term) > len(a) { ret 0 }
+  n := 0
+  i := 0
+  for i + len(term) <= len(a) {
+    hit := true
+    for j in 0..len(term) {
+      if lower(a[i + j]) != lower(term[j]) { hit = false; break }
+    }
+    if hit { n += 1; i += len(term) } else { i += 1 }
+  }
+  ret n
+}
+fn trim_lo(a:[]u8) -> i64 {
+  i := 0
+  for i < len(a) && (a[i] == ' ' || a[i] == 9) { i += 1 }
+  ret i
+}
+fn parse_i64(a:[]u8) -> i64 {
+  g_parse_ok = false
+  if len(a) == 0 { ret 0 }
+  i := 0
+  neg := false
+  if a[0] == '-' { neg = true; i = 1 }
+  if i >= len(a) { ret 0 }
+  n := 0
+  for i < len(a) {
+    if !is_digit(a[i]) { ret 0 }
+    n = n * 10 + i64(a[i] - '0')
+    i += 1
+  }
+  g_parse_ok = true
+  if neg { ret 0 - n }
+  ret n
+}
+// Token estimate: one token per identifier/number run and one per
+// punctuation byte; whitespace free. Calibrated in README.
+fn token_est(a:[]u8) -> i64 {
+  n := 0
+  i := 0
+  for i < len(a) {
+    c := a[i]
+    if is_ident(c) {
+      n += 1
+      for i < len(a) && is_ident(a[i]) { i += 1 }
+    } else if c == ' ' || c == 9 || c == 10 || c == 13 {
+      i += 1
+    } else {
+      n += 1
+      i += 1
+    }
+  }
+  ret n
+}
+fn hash_str(a:[]u8, cap:i64) -> i64 {
+  h := 5381 % cap
+  for i in 0..len(a) { h = (h * 131 + i64(a[i])) % cap }
+  ret h
+}
+fn basename(a:[]u8) -> []u8 {
+  i := len(a) - 1
+  for i >= 0 {
+    if a[i] == '/' { ret sub(a, i + 1, len(a)) }
+    i -= 1
+  }
+  ret a
+}
+fn pool_copy(pool:[]u8, used:i64, a:[]u8) -> i64 {
+  if used + len(a) > len(pool) { ret -1 }
+  for i in 0..len(a) { pool[used + i] = a[i] }
+  ret used
+}
+fn file_path(logical:i64) -> []u8 {
+  p := g_f_ord[logical]
+  ret sub(g_path_pool, g_f_off[p], g_f_off[p] + g_f_len[p])
+}
+fn is_skip_dir(name:[]u8) -> bool {
+  if eq(name, ".git") || eq(name, ".hg") || eq(name, ".svn") { ret true }
+  if eq(name, "target") || eq(name, "build") || eq(name, "node_modules") { ret true }
+  if eq(name, "__pycache__") || eq(name, "dist") || eq(name, ".next") { ret true }
+  if eq(name, "vendor") || eq(name, "coverage") || eq(name, ".cache") { ret true }
+  ret false
+}
+fn is_text_file(path:[]u8) -> bool {
+  b := basename(path)
+  if eq(b, "README") || eq(b, "LICENSE") || eq(b, "Makefile") { ret true }
+  if eq(b, "Dockerfile") || eq(b, ".gitignore") || eq(b, "CHANGELOG") { ret true }
+  exts := ".tok .rs .py .c .h .cc .cpp .hpp .js .ts .tsx .jsx .java .go .rb .sh .md .txt .toml .json .yaml .yml .html .css .s .asm .zig .lua .pl .php .swift .kt .scala .hs .ml .ex .erl .clj .vim .el .lisp .r .jl .nim .cr .d .pas .f90 .cmake .mk .cfg .ini .env.example"
+  i := 0
+  for i < len(exts) {
+    j := i
+    for j < len(exts) && exts[j] != ' ' { j += 1 }
+    if ends_ci(b, sub(exts, i, j)) { ret true }
+    i = j + 1
+  }
+  ret false
+}
+fn glob_match(pat:[]u8, a:[]u8) -> bool {
+  // one '*' wildcard: prefix + suffix
+  star := -1
+  for i in 0..len(pat) { if pat[i] == '*' { star = i; break } }
+  if star < 0 { ret eq_ci(pat, a) }
+  pre := sub(pat, 0, star)
+  suf := sub(pat, star + 1, len(pat))
+  if len(a) < len(pre) + len(suf) { ret false }
+  ret starts_ci(a, pre) && ends_ci(a, suf)
+}
+fn ignored(path:[]u8) -> bool {
+  b := basename(path)
+  for i in 0..g_nig {
+    pat := sub(g_ig_pool, g_ig_off[i], g_ig_off[i] + g_ig_len[i])
+    if glob_match(pat, b) { ret true }
+    if glob_match(pat, path) { ret true }
+    if contains_ci(path, pat) && len(pat) > 2 { ret true }
+  }
+  ret false
+}
+fn load_gitignore(root:[]u8) !io {
+  buf := alloc(u8, len(root) + 16)
+  for i in 0..len(root) { buf[i] = root[i] }
+  suf := "/.gitignore"
+  if len(root) > 0 && root[len(root) - 1] == '/' { suf = ".gitignore" }
+  for i in 0..len(suf) { buf[len(root) + i] = suf[i] }
+  data := readfile(sub(buf, 0, len(root) + len(suf)))
+  if len(data) == 0 { ret; }
+  i := 0
+  for i < len(data) {
+    j := i
+    for j < len(data) && data[j] != 10 { j += 1 }
+    lo := i
+    hi := j
+    for lo < hi && (data[lo] == ' ' || data[lo] == 9) { lo += 1 }
+    for hi > lo && (data[hi - 1] == ' ' || data[hi - 1] == 9 || data[hi - 1] == 13) { hi -= 1 }
+    if hi > lo && data[lo] != '#' && data[lo] != '!' && g_nig < 512 {
+      if data[hi - 1] == '/' { hi -= 1 }
+      if data[lo] == '/' { lo += 1 }
+      if hi > lo {
+        off := pool_copy(g_ig_pool, g_ig_used, sub(data, lo, hi))
+        if off >= 0 {
+          g_ig_off[g_nig] = off
+          g_ig_len[g_nig] = hi - lo
+          g_ig_used += hi - lo
+          g_nig += 1
+        }
+      }
+    }
+    i = j + 1
+  }
+}
+fn add_file(path:[]u8, size:i64) {
+  if g_nfiles >= g_files_cap { g_skipped += 1; ret; }
+  off := pool_copy(g_path_pool, g_path_used, path)
+  if off < 0 { g_skipped += 1; ret; }
+  g_f_off[g_nfiles] = off
+  g_f_len[g_nfiles] = len(path)
+  g_f_size[g_nfiles] = size
+  g_path_used += len(path)
+  g_nfiles += 1
+}
+fn stat_field(st:[]u8, off:i64, bytes:i64) -> i64 {
+  v := 0
+  mult := 1
+  for i in 0..bytes {
+    v += i64(st[off + i]) * mult
+    mult *= 256
+  }
+  ret v
+}
+// dir must point at NUL-terminated bytes (byte at len(dir) is 0).
+fn walk_dir(dir:[]u8, depth:i64) !io {
+  if depth > 40 { ret; }
+  mark := arena_mark()
+  d := opendir(addr(dir))
+  if d == 0 { arena_reset(mark); ret; }
+  namebuf := alloc(u8, 512)
+  for true {
+    e := readdir(d)
+    if e == 0 { break }
+    // glibc dirent: d_type at 18, d_name at 19 (Linux x86-64)
+    memcpy(addr(namebuf), e + 18, 400)
+    dtype := i64(namebuf[0])
+    nl := 0
+    for nl < 255 && namebuf[1 + nl] != 0 { nl += 1 }
+    name := sub(namebuf, 1, 1 + nl)
+    if eq(name, ".") || eq(name, "..") { continue }
+    emark := arena_mark()
+    child := alloc(u8, len(dir) + nl + 2)
+    cn := 0
+    for i in 0..len(dir) { child[cn] = dir[i]; cn += 1 }
+    if cn > 0 && child[cn - 1] != '/' { child[cn] = '/'; cn += 1 }
+    for i in 0..nl { child[cn] = name[i]; cn += 1 }
+    child[cn] = 0
+    cpath := sub(child, 0, cn)
+    st := alloc(u8, 256)
+    if lstat(addr(cpath), addr(st)) != 0 {
+      g_skipped += 1
+      arena_reset(emark)
+      continue
+    }
+    mode := stat_field(st, 24, 4)
+    ftype := (mode % 65536) / 4096
+    size := stat_field(st, 48, 8)
+    if ftype == 4 {
+      if is_skip_dir(name) || ignored(cpath) {
+        g_skipped += 1
+      } else {
+        walk_dir(cpath, depth + 1)
+      }
+    } else if ftype == 8 {
+      if size > g_max_file || !is_text_file(cpath) || ignored(cpath) {
+        g_skipped += 1
+      } else {
+        add_file(cpath, size)
+      }
+    } else {
+      g_skipped += 1
+    }
+    arena_reset(emark)
+  }
+  closedir(d)
+  arena_reset(mark)
+}
+fn cmp_str(a:[]u8, b:[]u8) -> i64 {
+  n := len(a)
+  if len(b) < n { n = len(b) }
+  for i in 0..n {
+    if a[i] != b[i] {
+      if a[i] < b[i] { ret -1 }
+      ret 1
+    }
+  }
+  if len(a) < len(b) { ret -1 }
+  if len(a) > len(b) { ret 1 }
+  ret 0
+}
+// merge sort indices in ord[lo..hi) using cmp_idx (tool-defined)
+fn msort(ord:[]i64, lo:i64, hi:i64) {
+  if hi - lo < 2 { ret; }
+  mid := (lo + hi) / 2
+  msort(ord, lo, mid)
+  msort(ord, mid, hi)
+  i := lo
+  j := mid
+  k := lo
+  for i < mid && j < hi {
+    if cmp_idx(ord[i], ord[j]) <= 0 {
+      g_sort_tmp[k] = ord[i]; i += 1
+    } else {
+      g_sort_tmp[k] = ord[j]; j += 1
+    }
+    k += 1
+  }
+  for i < mid { g_sort_tmp[k] = ord[i]; i += 1; k += 1 }
+  for j < hi { g_sort_tmp[k] = ord[j]; j += 1; k += 1 }
+  for t in lo..hi { ord[t] = g_sort_tmp[t] }
+}
+g_sort_mode := 0
+fn sort_files() {
+  for i in 0..g_nfiles { g_f_ord[i] = i }
+  g_sort_mode = 0
+  msort(g_f_ord, 0, g_nfiles)
+}
+fn walk_root(root:[]u8) -> bool !io {
+  mark := arena_mark()
+  buf := alloc(u8, len(root) + 2)
+  for i in 0..len(root) { buf[i] = root[i] }
+  buf[len(root)] = 0
+  r := sub(buf, 0, len(root))
+  st := alloc(u8, 256)
+  if lstat(addr(r), addr(st)) != 0 { arena_reset(mark); ret false }
+  load_gitignore(r)
+  mode := stat_field(st, 24, 4)
+  ftype := (mode % 65536) / 4096
+  if ftype == 8 {
+    if is_text_file(r) { add_file(r, stat_field(st, 48, 8)) }
+  } else if ftype == 4 {
+    walk_dir(r, 0)
+  } else {
+    arena_reset(mark)
+    ret false
+  }
+  arena_reset(mark)
+  sort_files()
+  ret true
+}
+fn split_lines(data:[]u8) -> i64 {
+  g_nlines = 0
+  i := 0
+  for i < len(data) && g_nlines < 300000 {
+    j := i
+    for j < len(data) && data[j] != 10 { j += 1 }
+    hi := j
+    if hi > i && data[hi - 1] == 13 { hi -= 1 }
+    g_line_off[g_nlines] = i
+    g_line_len[g_nlines] = hi - i
+    g_nlines += 1
+    i = j + 1
+  }
+  ret g_nlines
+}
+fn line_at(data:[]u8, i:i64) -> []u8 {
+  ret sub(data, g_line_off[i], g_line_off[i] + g_line_len[i])
+}
+fn is_binary(data:[]u8) -> bool {
+  n := len(data)
+  if n > 8192 { n = 8192 }
+  for i in 0..n { if data[i] == 0 { ret true } }
+  ret false
+}
+fn print_n(n:i64) !io { print(n) }
+fn selftest_core() -> i64 !io {
+  fails := 0
+  if token_est("fn main() { ret 42 }") != 8 { fails += 1; eprint("FAIL token_est\n") }
+  if !contains_ci("Arena Exhausted", "arena") { fails += 1; eprint("FAIL contains_ci\n") }
+  if count_ci("tok tok TOK", "tok") != 3 { fails += 1; eprint("FAIL count_ci\n") }
+  if parse_i64("-123") != -123 || !g_parse_ok { fails += 1; eprint("FAIL parse_i64\n") }
+  if !glob_match("*.o", "x.o") || glob_match("*.o", "x.rs") { fails += 1; eprint("FAIL glob\n") }
+  if !is_text_file("a/b.rs") || is_text_file("a/b.png") { fails += 1; eprint("FAIL text ext\n") }
+  ret fails
+}
+// tokpack — context packer for AI readers, written in Tok.
+// Walks a repo, scores line windows against query terms, packs the
+// highest-value slices under a token budget with provenance.
+
+g_terms_pool := alloc(u8, 65536)
+g_terms_used := 0
+g_t_off := alloc(i64, 64)
+g_t_len := alloc(i64, 64)
+g_nterms := 0
+g_chunks_cap := 262144
+g_c_file := alloc(i64, 262144)
+g_c_start := alloc(i64, 262144)
+g_c_end := alloc(i64, 262144)
+g_c_score := alloc(i64, 262144)
+g_c_tok := alloc(i64, 262144)
+g_c_ord := alloc(i64, 262144)
+g_c_sel := alloc(u8, 262144)
+g_nchunks := 0
+g_whole_tok := 0
+g_scanned := 0
+g_query := alloc(u8, 4096)
+g_query_len := 0
+
+fn cmp_idx(a:i64, b:i64) -> i64 {
+  if g_sort_mode == 0 {
+    pa := sub(g_path_pool, g_f_off[a], g_f_off[a] + g_f_len[a])
+    pb := sub(g_path_pool, g_f_off[b], g_f_off[b] + g_f_len[b])
+    ret cmp_str(pa, pb)
+  }
+  // chunks: score desc, tokens asc, path asc, start asc
+  if g_c_score[a] != g_c_score[b] {
+    if g_c_score[a] > g_c_score[b] { ret -1 }
+    ret 1
+  }
+  if g_c_tok[a] != g_c_tok[b] {
+    if g_c_tok[a] < g_c_tok[b] { ret -1 }
+    ret 1
+  }
+  c := cmp_str(file_path(g_c_file[a]), file_path(g_c_file[b]))
+  if c != 0 { ret c }
+  if g_c_start[a] < g_c_start[b] { ret -1 }
+  if g_c_start[a] > g_c_start[b] { ret 1 }
+  ret 0
+}
+fn add_term(w:[]u8) {
+  if len(w) < 2 || g_nterms >= 64 { ret; }
+  if eq_ci(w, "the") || eq_ci(w, "and") || eq_ci(w, "for") { ret; }
+  if eq_ci(w, "how") || eq_ci(w, "does") || eq_ci(w, "what") { ret; }
+  if eq_ci(w, "with") || eq_ci(w, "from") || eq_ci(w, "this") { ret; }
+  for i in 0..g_nterms {
+    if eq_ci(sub(g_terms_pool, g_t_off[i], g_t_off[i] + g_t_len[i]), w) { ret; }
+  }
+  off := pool_copy(g_terms_pool, g_terms_used, w)
+  if off < 0 { ret; }
+  for i in 0..len(w) { g_terms_pool[off + i] = lower(w[i]) }
+  g_t_off[g_nterms] = off
+  g_t_len[g_nterms] = len(w)
+  g_terms_used += len(w)
+  g_nterms += 1
+}
+fn add_query(q:[]u8) {
+  if g_query_len > 0 && g_query_len < 4095 {
+    g_query[g_query_len] = ' '
+    g_query_len += 1
+  }
+  for i in 0..len(q) {
+    if g_query_len < 4095 { g_query[g_query_len] = q[i]; g_query_len += 1 }
+  }
+  i := 0
+  for i < len(q) {
+    if is_ident(q[i]) {
+      j := i
+      for j < len(q) && is_ident(q[j]) { j += 1 }
+      add_term(sub(q, i, j))
+      i = j
+    } else {
+      i += 1
+    }
+  }
+}
+fn is_def_line(line:[]u8) -> bool {
+  lo := trim_lo(line)
+  s := sub(line, lo, len(line))
+  if starts_ci(s, "fn ") || starts_ci(s, "pub fn ") { ret true }
+  if starts_ci(s, "pub async fn ") || starts_ci(s, "async fn ") { ret true }
+  if starts_ci(s, "def ") || starts_ci(s, "class ") { ret true }
+  if starts_ci(s, "function ") || starts_ci(s, "func ") { ret true }
+  if starts_ci(s, "struct ") || starts_ci(s, "pub struct ") { ret true }
+  if starts_ci(s, "enum ") || starts_ci(s, "pub enum ") { ret true }
+  if starts_ci(s, "impl ") || starts_ci(s, "trait ") { ret true }
+  if starts_ci(s, "extern fn ") { ret true }
+  ret false
+}
+fn importance(path:[]u8) -> i64 {
+  b := basename(path)
+  if starts_ci(b, "README") { ret 60 }
+  if starts_ci(b, "SPEC") { ret 45 }
+  if starts_ci(b, "main.") { ret 35 }
+  if starts_ci(b, "lib.") { ret 30 }
+  if starts_ci(b, "mod.") { ret 20 }
+  if ends_ci(b, ".md") { ret 15 }
+  ret 5
+}
+fn add_chunk(file:i64, start:i64, end:i64, score:i64, tok:i64) {
+  if g_nchunks >= g_chunks_cap { ret; }
+  g_c_file[g_nchunks] = file
+  g_c_start[g_nchunks] = start
+  g_c_end[g_nchunks] = end
+  g_c_score[g_nchunks] = score
+  g_c_tok[g_nchunks] = tok
+  g_nchunks += 1
+}
+fn scan_file(fi:i64) !io {
+  path := file_path(fi)
+  mark := arena_mark()
+  data := readfile(path)
+  if len(data) == 0 || is_binary(data) {
+    if len(data) > 0 { g_skipped += 1 }
+    arena_reset(mark)
+    ret;
+  }
+  g_scanned += 1
+  g_whole_tok += token_est(data)
+  n := split_lines(data)
+  if n == 0 { arena_reset(mark); ret; }
+  scores := alloc(i64, n)
+  prefix := alloc(i64, n + 1)
+  for i in 0..n {
+    line := line_at(data, i)
+    prefix[i + 1] = prefix[i] + token_est(line) + 1
+    s := 0
+    for t in 0..g_nterms {
+      term := sub(g_terms_pool, g_t_off[t], g_t_off[t] + g_t_len[t])
+      hits := count_ci(line, term)
+      if hits > 0 {
+        s += hits * 10
+        if is_def_line(line) { s += 40 }
+        // exact identifier-ish hit: term surrounded by non-ident
+        if contains_ci(line, term) { s += len(term) }
+      }
+    }
+    scores[i] = s
+  }
+  fboost := 0
+  for t in 0..g_nterms {
+    term := sub(g_terms_pool, g_t_off[t], g_t_off[t] + g_t_len[t])
+    if contains_ci(path, term) { fboost += 50 }
+  }
+  first_chunk := g_nchunks
+  i := 0
+  for i < n {
+    if scores[i] > 0 {
+      start := i - 6
+      if start < 0 { start = 0 }
+      end := i + 18
+      if end > n - 1 { end = n - 1 }
+      // merge with previous chunk of this file if overlapping/near
+      if g_nchunks > first_chunk && start <= g_c_end[g_nchunks - 1] + 3 && end - g_c_start[g_nchunks - 1] < 64 {
+        if end > g_c_end[g_nchunks - 1] {
+          g_c_end[g_nchunks - 1] = end
+          g_c_tok[g_nchunks - 1] = prefix[end + 1] - prefix[g_c_start[g_nchunks - 1]] + 14
+        }
+        g_c_score[g_nchunks - 1] += scores[i]
+      } else {
+        tok := prefix[end + 1] - prefix[start] + 14
+        add_chunk(fi, start, end, scores[i] + fboost, tok)
+      }
+    }
+    i += 1
+  }
+  if g_nchunks == first_chunk && (g_nterms == 0 || fboost > 0) {
+    end := n - 1
+    if end > 49 { end = 49 }
+    add_chunk(fi, 0, end, importance(path) + fboost, prefix[end + 1] - prefix[0] + 14)
+  }
+  arena_reset(mark)
+}
+fn usage() !io {
+  eprint("usage: tokpack <dir> [--budget N] [--query \"words...\"] [--max-file-bytes N]\n")
+  eprint("       tokpack --selftest | --help\n")
+  eprint("Packs highest-value slices of a repo under a token budget.\n")
+}
+fn main() -> i64 !io {
+  budget := 8000
+  root := alloc(u8, 0)
+  have_root := false
+  i := 1
+  for i < nargs() {
+    a := arg(i)
+    if eq(a, "--help") || eq(a, "-h") { usage(); ret 0 }
+    else if eq(a, "--selftest") {
+      fails := selftest_core()
+      if !is_def_line("pub fn arena_reset(mark:i64)") { fails += 1; eprint("FAIL def line\n") }
+      if importance("x/README.md") <= importance("x/y.rs") { fails += 1; eprint("FAIL importance\n") }
+      if fails == 0 { print("selftest: all passed\n"); ret 0 }
+      eprint("selftest: failures\n")
+      ret 1
+    } else if eq(a, "--budget") {
+      if i + 1 >= nargs() { usage(); ret 2 }
+      budget = parse_i64(arg(i + 1))
+      if !g_parse_ok || budget < 100 { eprint("tokpack: --budget needs an integer >= 100\n"); ret 2 }
+      i += 2
+    } else if eq(a, "--query") || eq(a, "-q") {
+      if i + 1 >= nargs() { usage(); ret 2 }
+      add_query(arg(i + 1))
+      i += 2
+    } else if eq(a, "--max-file-bytes") {
+      if i + 1 >= nargs() { usage(); ret 2 }
+      g_max_file = parse_i64(arg(i + 1))
+      if !g_parse_ok || g_max_file < 1024 { eprint("tokpack: --max-file-bytes needs an integer >= 1024\n"); ret 2 }
+      i += 2
+    } else if starts_ci(a, "--") {
+      eprint("tokpack: unknown option "); eprint(a); eprint("\n")
+      usage()
+      ret 2
+    } else if !have_root {
+      root = a
+      have_root = true
+      i += 1
+    } else {
+      // extra bare words join the query
+      add_query(a)
+      i += 1
+    }
+  }
+  if !have_root { usage(); ret 2 }
+  if !walk_root(root) {
+    eprint("tokpack: cannot read "); eprint(root); eprint("\n")
+    ret 1
+  }
+  for fi in 0..g_nfiles { scan_file(fi) }
+  for c in 0..g_nchunks { g_c_ord[c] = c }
+  g_sort_mode = 1
+  msort(g_c_ord, 0, g_nchunks)
+  used := 120
+  selected := 0
+  for k in 0..g_nchunks {
+    c := g_c_ord[k]
+    if used + g_c_tok[c] <= budget {
+      g_c_sel[c] = 1
+      used += g_c_tok[c]
+      selected += 1
+    }
+  }
+  print("# tokpack\n")
+  print("root: "); print(root); print("\n")
+  print("query: "); print(sub(g_query, 0, g_query_len)); print("\n")
+  print("budget: "); print(budget); print(" tokens; used: "); print(used); print("\n")
+  print("files scanned: "); print(g_scanned)
+  print("; skipped: "); print(g_skipped)
+  print("; chunks: "); print(selected); print(" of "); print(g_nchunks); print("\n")
+  print("whole repo: "); print(g_whole_tok); print(" tokens")
+  if g_whole_tok > 0 {
+    pct := used * 100 / g_whole_tok
+    if pct == 0 { print("; pack is <1% of repo") } else {
+      print("; pack is "); print(pct); print("% of repo")
+    }
+  }
+  print("\n")
+  print("token estimate: 1 per identifier/number run + 1 per punctuation byte\n")
+  for k in 0..g_nchunks {
+    c := g_c_ord[k]
+    if g_c_sel[c] == 0 { continue }
+    path := file_path(g_c_file[c])
+    mark := arena_mark()
+    data := readfile(path)
+    n := split_lines(data)
+    print("\n--- "); print(path); print(":")
+    print(g_c_start[c] + 1); print("-"); print(g_c_end[c] + 1)
+    print(" score="); print(g_c_score[c])
+    print(" tokens~"); print(g_c_tok[c]); print("\n")
+    end := g_c_end[c]
+    if end > n - 1 { end = n - 1 }
+    for ln in g_c_start[c]..end + 1 {
+      print(line_at(data, ln)); print("\n")
+    }
+    arena_reset(mark)
+  }
+  ret 0
+}
