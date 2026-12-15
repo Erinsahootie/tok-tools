@@ -94,3 +94,10 @@ That is the honest current reality.
   and says so where it can. tokpatch/tokproof/tokbrief write or
   execute only as documented per tool — read tokpatch.md,
   tokproof.md, tokbrief.md before wiring them into an agent.
+
+## Version
+
+Current version: **0.2.0** — family-wide semantic versioning by
+stage/round (patch = fixes, minor = feature stage, major =
+breaking), recorded in `VERSION`; see `CHANGELOG.md` and the
+family changelog in tok-lang.

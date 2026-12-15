@@ -572,7 +572,7 @@ fn scan_file(fi:i64) !io {
 }
 fn usage() !io {
   eprint("usage: tokpack <dir> [--budget N] [--query \"words...\"] [--max-file-bytes N]\n")
-  eprint("       tokpack --selftest | --help\n")
+  eprint("       tokpack --selftest | --help | --version\n")
   eprint("Packs highest-value slices of a repo under a token budget.\n")
 }
 fn main() -> i64 !io {
@@ -582,7 +582,8 @@ fn main() -> i64 !io {
   i := 1
   for i < nargs() {
     a := arg(i)
-    if eq(a, "--help") || eq(a, "-h") { usage(); ret 0 }
+    if eq(a, "--version") { print("tokpack 0.2.0\n"); ret 0 }
+    else if eq(a, "--help") || eq(a, "-h") { usage(); ret 0 }
     else if eq(a, "--selftest") {
       fails := selftest_core()
       if !is_def_line("pub fn arena_reset(mark:i64)") { fails += 1; eprint("FAIL def line\n") }

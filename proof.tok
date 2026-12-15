@@ -1018,7 +1018,7 @@ fn print_receipt() !io {
 fn usage() !io {
   eprint("usage: tokproof [--json] [--root DIR] [--hash PATH]... -- command args...\n")
   eprint("       tokproof [--json] [--root DIR] [--hash PATH]... command args...\n")
-  eprint("       tokproof --selftest | --help\n")
+  eprint("       tokproof --selftest | --help | --version\n")
   eprint("Runs the command (no shell), prints a proof receipt: exit, duration,\n")
   eprint("parsed pass/fail counts, first error, and an FNV-1a hash of the tree\n")
   eprint("(--root, default ., plus each --hash path) taken before the run.\n")
@@ -1100,6 +1100,7 @@ fn main() -> i64 !io {
       g_cmd_start = i + 1
       i = nargs()
       break
+    } else if eq(a, "--version") { print("tokproof 0.2.0\n"); ret 0
     } else if eq(a, "--help") || eq(a, "-h") {
       usage()
       ret 0

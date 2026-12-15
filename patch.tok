@@ -724,7 +724,7 @@ fn uline(s:[]u8, err:bool) !io {
 }
 fn usage(err:bool) !io {
   uline("usage: tokpatch [--check|--dry-run] [--root DIR] [patchfile|-]\n", err)
-  uline("       tokpatch --selftest | --help\n", err)
+  uline("       tokpatch --selftest | --help | --version\n", err)
   uline("Applies anchored hunks (@file/@find/@replace, @insert-after,\n", err)
   uline("@insert-before, @delete, @create; see tokpatch.md). No\n", err)
   uline("patchfile or - reads stdin. All hunks verify in memory\n", err)
@@ -782,7 +782,8 @@ fn main() -> i64 !io {
   i := 1
   for i < nargs() {
     a := arg(i)
-    if eq(a, "--help") || eq(a, "-h") {
+    if eq(a, "--version") { print("tokpatch 0.2.0\n"); ret 0
+    } else if eq(a, "--help") || eq(a, "-h") {
       usage(false)
       ret 0
     } else if eq(a, "--selftest") {

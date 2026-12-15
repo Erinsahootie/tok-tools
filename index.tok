@@ -653,9 +653,10 @@ fn print_sym(i:i64) !io {
 }
 fn usage() !io {
   eprint("usage: tokindex <dir> <def|refs|callers|blast|stats> [name] [--depth N]\n")
-  eprint("       tokindex --selftest | --help\n")
+  eprint("       tokindex --selftest | --help | --version\n")
 }
 fn main() -> i64 !io {
+  if nargs() >= 2 && eq(arg(1), "--version") { print("tokindex 0.2.0\n"); ret 0 }
   if nargs() >= 2 && eq(arg(1), "--help") { usage(); ret 0 }
   if nargs() >= 2 && eq(arg(1), "--selftest") {
     fails := selftest_core()

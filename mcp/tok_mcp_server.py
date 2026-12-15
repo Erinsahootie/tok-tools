@@ -45,7 +45,20 @@ import tempfile
 from pathlib import Path
 
 SERVER_NAME = "tok-tools"
-SERVER_VERSION = "0.1.0"
+def _read_version():
+    here = Path(__file__).resolve().parent
+    for cand in (here.parent / "VERSION", here / "VERSION",
+                 here.parent / "tok" / "VERSION"):
+        try:
+            v = cand.read_text().strip()
+        except OSError:
+            continue
+        if v:
+            return v
+    return "0.0.0+unknown"
+
+
+SERVER_VERSION = _read_version()
 SUPPORTED_PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
 MAX_OUTPUT_CHARS = 65536
 MAX_SOURCE_CHARS = 262144

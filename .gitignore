@@ -4,6 +4,7 @@ tokdigest
 tokpatch
 tokproof
 tokbrief
+tokdiag
 *.elf
 *.s
 *.o
