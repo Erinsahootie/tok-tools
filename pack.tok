@@ -251,8 +251,19 @@ fn walk_dir(dir:[]u8, depth:i64) !io {
   for true {
     e := readdir(d)
     if e == 0 { break }
-    // glibc dirent: d_type at 18, d_name at 19 (Linux x86-64)
-    memcpy(addr(namebuf), e + 18, 400)
+    // glibc dirent: d_reclen u16 at 16, d_type at 18, d_name
+    // at 19 (Linux x86-64; the macOS build patches 18->20 and
+    // reclen-18 -> reclen-20; d_reclen is at 16 on both).
+    // Copy only within d_reclen: a fixed 400-byte copy reads
+    // past the last entry in readdir's buffer and can segfault
+    // at a page boundary.
+    memcpy(addr(namebuf), e + 16, 2)
+    reclen := i64(namebuf[0]) + i64(namebuf[1]) * 256
+    ncopy := reclen - 18
+    if ncopy > 256 { ncopy = 256 }
+    if ncopy < 2 { continue }
+    memcpy(addr(namebuf), e + 18, ncopy)
+    namebuf[ncopy] = 0
     dtype := i64(namebuf[0])
     nl := 0
     for nl < 255 && namebuf[1 + nl] != 0 { nl += 1 }
