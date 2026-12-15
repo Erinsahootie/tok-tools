@@ -1,6 +1,6 @@
 # tok-tools — AI tools written in Tok
 
-Seven tools an AI reaches for daily, written in
+Eight tools an AI reaches for daily, written in
 [Tok](../tok-lang) itself: few tokens, no undefined behaviour,
 effects in signatures, predictable assembly. MIT licence.
 
@@ -13,17 +13,19 @@ effects in signatures, predictable assembly. MIT licence.
 | **tokproof** | `proof.tok` | Proof receipt: run a command, get counts/first error/tree hash |
 | **tokbrief** | `brief.tok` | Repo brief: llms.txt / AGENTS.md inside a token budget |
 | **tokdiag** | `diag.tok` | Diagnostics: compiler/test log -> tiny structured JSON |
+| **tokjanitor** | `janitor.tok` | Context janitor: read-only disk/cache survey, tiny structured report |
 
 Per-tool docs: [tokpack](tokpack.md) · [tokindex](tokindex.md) ·
 [tokdigest](tokdigest.md) · [tokpatch](tokpatch.md) ·
 [tokproof](tokproof.md) · [tokbrief](tokbrief.md) ·
-[tokdiag](tokdiag.md).
+[tokdiag](tokdiag.md) · [tokjanitor](tokjanitor.md).
 
 **For other AIs:** an MCP server in [`mcp/`](mcp/README.md)
-exposes all seven tools plus `tok_compile`, `tok_run`, and
-`tok_reference` to any MCP-capable client (Claude Code, Cursor,
-…). Python stdlib only, zero install. AI readers: start with
-[llms.txt](llms.txt) / [AGENTS.md](AGENTS.md).
+exposes all eight tools plus `tok_compile`, `tok_run`, and
+`tok_reference` (11 tools) to any MCP-capable client (Claude
+Code, Cursor, …). Python stdlib only, zero install. AI readers:
+start with [FOR-AI.md](FOR-AI.md) (copy-paste token-saver hard
+rules), [llms.txt](llms.txt) / [AGENTS.md](AGENTS.md).
 
 ## Build
 
@@ -31,9 +33,9 @@ Needs `../tok-lang` beside this repo (override with `TOK_LANG=`),
 Python 3, and clang.
 
 ```sh
-./build.sh              # tokc.py compiles all seven
-./build.sh --selfhost   # self-hosted Tok compiler compiles all seven
-for t in tokpack tokindex tokdigest tokpatch tokproof tokbrief tokdiag; do ./$t --selftest; done
+./build.sh              # tokc.py compiles all eight
+./build.sh --selfhost   # self-hosted Tok compiler compiles all eight
+for t in tokpack tokindex tokdigest tokpatch tokproof tokbrief tokdiag tokjanitor; do ./$t --selftest; done
 python3 tests/run_tests.py   # integration checks
 python3 mcp/tests/test_mcp.py  # MCP protocol checks
 ```
@@ -76,6 +78,14 @@ That is the honest current reality.
 - **tokbrief**: llms.txt/AGENTS.md brief inside a token budget
   (default 1200), deterministic, stdout by default and refuses to
   overwrite an existing brief without `--force`.
+- **tokpack cache**: saved packs keyed by query+options+content
+  hash of candidate files; repeat on an unchanged tree is a
+  cache hit with a one-line header, any relevant edit
+  invalidates (tested hit/miss/invalidate/add/option-change).
+- **tokjanitor**: read-only disk/cache survey — totals, biggest
+  dirs/files, `.git`/`target`/`node_modules`/cache sizes, top
+  extensions, human or `--json`, in ~15 lines instead of pages
+  of `du` output. Never deletes.
 
 ## Shared limits
 

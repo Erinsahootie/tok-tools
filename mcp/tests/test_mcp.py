@@ -105,7 +105,7 @@ with tempfile.TemporaryDirectory() as td:
     names = [t["name"] for t in r["result"]["tools"]]
     check("tools-list", names == ["tokpack", "tokindex", "tokdigest",
                                   "tokpatch", "tokproof", "tokbrief",
-                                  "tokdiag",
+                                  "tokdiag", "tokjanitor",
                                   "tok_compile", "tok_run", "tok_reference"],
           str(names))
     check("tools-have-schemas",
@@ -218,6 +218,37 @@ with tempfile.TemporaryDirectory() as td:
     res, text = c.text("tokdiag", {"log": str(log)})
     check("tokdiag-json", not res["isError"] and '"count":1' in text
           and '"line":2' in text, text[:300])
+
+    # tokpack cache passthrough: miss then hit, cache=false bypasses
+    cache_dir = repo.parent / "packcache-mcp"  # outside packed root
+    res, text = c.text("tokpack", {"dir": str(repo), "budget": 600,
+                                   "query": "arena reset",
+                                   "cache_dir": str(cache_dir)})
+    check("tokpack-cache-miss", not res["isError"]
+          and "cache hit" not in text, text[:200])
+    res, text = c.text("tokpack", {"dir": str(repo), "budget": 600,
+                                   "query": "arena reset",
+                                   "cache_dir": str(cache_dir)})
+    check("tokpack-cache-hit", not res["isError"]
+          and text.startswith("# tokpack cache hit"), text[:200])
+    res, text = c.text("tokpack", {"dir": str(repo), "budget": 600,
+                                   "query": "arena reset", "cache": False,
+                                   "cache_dir": str(cache_dir)})
+    check("tokpack-cache-bypass", not res["isError"]
+          and "cache hit" not in text, text[:200])
+
+    # tokjanitor human + json
+    res, text = c.text("tokjanitor", {"dirs": [str(repo)], "top": 3})
+    check("tokjanitor-human", not res["isError"]
+          and text.startswith("# tokjanitor") and "special:" in text,
+          text[:300])
+    res, text = c.text("tokjanitor", {"dir": str(repo), "top": 3,
+                                      "json": True})
+    rep = res.get("structuredContent", {}).get("report", {})
+    check("tokjanitor-json", not res["isError"]
+          and rep.get("files", 0) > 0 and "special" in rep, text[:300])
+    res, text = c.text("tokjanitor", {"dirs": ["/nonexistent-xyz"]})
+    check("tokjanitor-bad-dir-iserror", res["isError"])
 
     # tok_compile both targets + error
     src = 'fn main() !io {\n  print("hello from tok\\n")\n}\n'

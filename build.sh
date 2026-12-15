@@ -7,7 +7,7 @@
 set -eu
 cd "$(dirname "$0")"
 ROOT=${TOK_LANG:-../tok-lang}
-TOOLS="pack:tokpack index:tokindex digest:tokdigest patch:tokpatch proof:tokproof brief:tokbrief diag:tokdiag"
+TOOLS="pack:tokpack index:tokindex digest:tokdigest patch:tokpatch proof:tokproof brief:tokbrief diag:tokdiag janitor:tokjanitor"
 if [ "${1:-}" = "--selfhost" ]; then
     echo "stage 0: tokc.py compiles tokc.tok"
     python3 "$ROOT/tokc.py" "$ROOT/tokc.tok" --target x86_64 \
@@ -31,4 +31,4 @@ else
         cp "/tmp/$out.elf" "$out"
     done
 fi
-echo "built ./tokpack ./tokindex ./tokdigest ./tokpatch ./tokproof ./tokbrief ./tokdiag"
+echo "built ./tokpack ./tokindex ./tokdigest ./tokpatch ./tokproof ./tokbrief ./tokdiag ./tokjanitor"

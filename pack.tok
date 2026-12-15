@@ -7,6 +7,8 @@ extern fn readdir(d:i64) -> i64 !io
 extern fn closedir(d:i64) -> i32 !io
 extern fn lstat(path:i64, buf:i64) -> i32 !io
 extern fn memcpy(dst:i64, src:i64, n:i64) -> i64
+extern fn getenv(name:i64) -> i64 !io
+extern fn mkdir(path:i64, mode:i32) -> i32 !io
 
 g_max_file := 2097152
 g_files_cap := 60000
@@ -138,6 +140,7 @@ fn is_skip_dir(name:[]u8) -> bool {
   if eq(name, "target") || eq(name, "build") || eq(name, "node_modules") { ret true }
   if eq(name, "__pycache__") || eq(name, "dist") || eq(name, ".next") { ret true }
   if eq(name, "vendor") || eq(name, "coverage") || eq(name, ".cache") { ret true }
+  if eq(name, ".tokpack-cache") { ret true }
   ret false
 }
 fn is_text_file(path:[]u8) -> bool {
@@ -581,8 +584,187 @@ fn scan_file(fi:i64) !io {
   }
   arena_reset(mark)
 }
+
+// ---- saved-pack cache ----
+// Key = FNV-1a over version + root + raw query + budget +
+// max-file-bytes + skipped/file counts + every candidate file's
+// path, size and CONTENT (sorted order). Any relevant change
+// (edit, add, remove, rename, .gitignore change that alters the
+// candidate set, option change) yields a different key: a hit
+// can never serve a stale pack. Conservative: a differently
+// spelled query/root with the same meaning misses, never hits
+// wrongly. Hit still reads candidate files to hash them (the
+// saving is tokens/re-scan, not disk IO).
+g_cache := true
+g_cache_dir := ""
+g_have_cache_dir := false
+g_out := alloc(u8, 8388608)
+g_out_len := 0
+g_out_over := false
+g_emit_buf := false
+g_fnv := 0
+g_key := alloc(u8, 16)
+fn out_s(a:[]u8) !io {
+  if !g_emit_buf { print(a); ret; }
+  if g_out_len + len(a) > len(g_out) { g_out_over = true; ret; }
+  for i in 0..len(a) { g_out[g_out_len + i] = a[i] }
+  g_out_len += len(a)
+}
+fn out_n(n:i64) !io {
+  if !g_emit_buf { print(n); ret; }
+  buf := alloc(u8, 24)
+  k := 0
+  m := n
+  if m < 0 { out_s("-"); m = 0 - m }
+  if m == 0 { out_s("0"); ret; }
+  for m > 0 { buf[k] = u8(48 + m % 10); k += 1; m = m / 10 }
+  for k > 0 { k -= 1; out_s(sub(buf, k, k + 1)) }
+}
+fn fnv_reset() { g_fnv = -3750763034362895579 }
+fn fnv_byte(b:u8) {
+  q := g_fnv / 256
+  r := g_fnv % 256
+  low := r
+  high := q
+  if r < 0 { low = r + 256; high = q - 1 }
+  x := 0
+  p := 1
+  for p < 256 {
+    if (low / p) % 2 != i64(b) / p % 2 { x += p }
+    p *= 2
+  }
+  g_fnv = (high * 256 + x) * 1099511628211
+}
+fn fnv_bytes(a:[]u8) { for i in 0..len(a) { fnv_byte(a[i]) } }
+fn fnv_num(n:i64) {
+  if n < 0 { fnv_byte('-'); n = 0 - n }
+  if n == 0 { fnv_byte('0'); ret; }
+  buf := alloc(u8, 24)
+  k := 0
+  for n > 0 { buf[k] = u8(48 + n % 10); k += 1; n = n / 10 }
+  for k > 0 { k -= 1; fnv_byte(buf[k]) }
+}
+fn fnv_hex() -> []u8 {
+  // 16 hex digits of the 64-bit pattern, low byte first extracted
+  v := g_fnv
+  for i in 0..8 {
+    q := v / 256
+    r := v % 256
+    if r < 0 { r += 256; q -= 1 }
+    hi := r / 16
+    lo := r % 16
+    g_key[14 - i * 2] = u8(48 + hi)
+    if hi > 9 { g_key[14 - i * 2] = u8(87 + hi) }
+    g_key[15 - i * 2] = u8(48 + lo)
+    if lo > 9 { g_key[15 - i * 2] = u8(87 + lo) }
+    v = q
+  }
+  ret sub(g_key, 0, 16)
+}
+fn cache_key(root:[]u8, budget:i64) -> []u8 !io {
+  fnv_reset()
+  fnv_bytes("tokpack-cache-v1 0.2.0")
+  fnv_byte(0); fnv_bytes(root)
+  fnv_byte(0); fnv_bytes(sub(g_query, 0, g_query_len))
+  fnv_byte(0); fnv_num(budget)
+  fnv_byte(0); fnv_num(g_max_file)
+  fnv_byte(0); fnv_num(g_skipped)
+  fnv_byte(0); fnv_num(g_nfiles)
+  for fi in 0..g_nfiles {
+    path := file_path(fi)
+    fnv_byte(0); fnv_bytes(path)
+    fnv_byte(0); fnv_num(g_f_size[g_f_ord[fi]])
+    mark := arena_mark()
+    data := readfile(path)
+    fnv_byte(0); fnv_num(len(data)); fnv_byte(0); fnv_bytes(data)
+    arena_reset(mark)
+  }
+  ret fnv_hex()
+}
+fn getenv_slice(name:[]u8) -> []u8 !io {
+  buf := alloc(u8, len(name) + 1)
+  for i in 0..len(name) { buf[i] = name[i] }
+  buf[len(name)] = 0
+  ptr := getenv(addr(buf))
+  if ptr == 0 { ret sub(buf, 0, 0) }
+  out := alloc(u8, 4096)
+  one := alloc(u8, 1)
+  n := 0
+  for n < 4095 {
+    memcpy(addr(one), ptr + n, 1)
+    if one[0] == 0 { break }
+    out[n] = one[0]
+    n += 1
+  }
+  ret sub(out, 0, n)
+}
+fn join2(a:[]u8, b:[]u8) -> []u8 {
+  buf := alloc(u8, len(a) + len(b) + 2)
+  n := 0
+  for i in 0..len(a) { buf[n] = a[i]; n += 1 }
+  if n > 0 && buf[n - 1] != '/' { buf[n] = '/'; n += 1 }
+  for i in 0..len(b) { buf[n] = b[i]; n += 1 }
+  buf[n] = 0
+  ret sub(buf, 0, n)
+}
+fn cache_dir() -> []u8 !io {
+  if g_have_cache_dir { ret g_cache_dir }
+  home := getenv_slice("HOME")
+  if len(home) == 0 { ret home }
+  ret join2(join2(home, ".cache"), "tokpack")
+}
+fn mkdir_parents(dir:[]u8) !io {
+  buf := alloc(u8, len(dir) + 1)
+  for i in 0..len(dir) { buf[i] = dir[i] }
+  buf[len(dir)] = 0
+  for i in 1..len(dir) {
+    if buf[i] == '/' {
+      buf[i] = 0
+      mkdir(addr(buf), 511)
+      buf[i] = '/'
+    }
+  }
+  mkdir(addr(buf), 511)
+}
+fn emit_pack(root:[]u8, budget:i64, used:i64, selected:i64) !io {
+  out_s("# tokpack\n")
+  out_s("root: "); out_s(root); out_s("\n")
+  out_s("query: "); out_s(sub(g_query, 0, g_query_len)); out_s("\n")
+  out_s("budget: "); out_n(budget); out_s(" tokens; used: "); out_n(used); out_s("\n")
+  out_s("files scanned: "); out_n(g_scanned)
+  out_s("; skipped: "); out_n(g_skipped)
+  out_s("; chunks: "); out_n(selected); out_s(" of "); out_n(g_nchunks); out_s("\n")
+  out_s("whole repo: "); out_n(g_whole_tok); out_s(" tokens")
+  if g_whole_tok > 0 {
+    pct := used * 100 / g_whole_tok
+    if pct == 0 { out_s("; pack is <1% of repo") } else {
+      out_s("; pack is "); out_n(pct); out_s("% of repo")
+    }
+  }
+  out_s("\n")
+  out_s("token estimate: 1 per identifier/number run + 1 per punctuation byte\n")
+  for k in 0..g_nchunks {
+    c := g_c_ord[k]
+    if g_c_sel[c] == 0 { continue }
+    path := file_path(g_c_file[c])
+    mark := arena_mark()
+    data := readfile(path)
+    n := split_lines(data)
+    out_s("\n--- "); out_s(path); out_s(":")
+    out_n(g_c_start[c] + 1); out_s("-"); out_n(g_c_end[c] + 1)
+    out_s(" score="); out_n(g_c_score[c])
+    out_s(" tokens~"); out_n(g_c_tok[c]); out_s("\n")
+    end := g_c_end[c]
+    if end > n - 1 { end = n - 1 }
+    for ln in g_c_start[c]..end + 1 {
+      out_s(line_at(data, ln)); out_s("\n")
+    }
+    arena_reset(mark)
+  }
+}
 fn usage() !io {
   eprint("usage: tokpack <dir> [--budget N] [--query \"words...\"] [--max-file-bytes N]\n")
+  eprint("       [--no-cache] [--cache-dir DIR]  (default cache: ~/.cache/tokpack)\n")
   eprint("       tokpack --selftest | --help | --version\n")
   eprint("Packs highest-value slices of a repo under a token budget.\n")
 }
@@ -599,6 +781,12 @@ fn main() -> i64 !io {
       fails := selftest_core()
       if !is_def_line("pub fn arena_reset(mark:i64)") { fails += 1; eprint("FAIL def line\n") }
       if importance("x/README.md") <= importance("x/y.rs") { fails += 1; eprint("FAIL importance\n") }
+      fnv_reset(); fnv_bytes("tokpack")
+      if len(fnv_hex()) != 16 { fails += 1; eprint("FAIL fnv hex\n") }
+      g_emit_buf = true; g_out_len = 0; g_out_over = false
+      out_s("ab"); out_n(42); out_s("c")
+      if !eq(sub(g_out, 0, g_out_len), "ab42c") { fails += 1; eprint("FAIL out buf\n") }
+      g_emit_buf = false
       if fails == 0 { print("selftest: all passed\n"); ret 0 }
       eprint("selftest: failures\n")
       ret 1
@@ -615,6 +803,14 @@ fn main() -> i64 !io {
       if i + 1 >= nargs() { usage(); ret 2 }
       g_max_file = parse_i64(arg(i + 1))
       if !g_parse_ok || g_max_file < 1024 { eprint("tokpack: --max-file-bytes needs an integer >= 1024\n"); ret 2 }
+      i += 2
+    } else if eq(a, "--no-cache") {
+      g_cache = false
+      i += 1
+    } else if eq(a, "--cache-dir") {
+      if i + 1 >= nargs() { usage(); ret 2 }
+      g_cache_dir = arg(i + 1)
+      g_have_cache_dir = true
       i += 2
     } else if starts_ci(a, "--") {
       eprint("tokpack: unknown option "); eprint(a); eprint("\n")
@@ -635,6 +831,47 @@ fn main() -> i64 !io {
     eprint("tokpack: cannot read "); eprint(root); eprint("\n")
     ret 1
   }
+  // cache lookup before scanning: key hashes candidate contents
+  cdir := alloc(u8, 0)
+  cfile := alloc(u8, 0)
+  key := alloc(u8, 0)
+  if g_cache {
+    cdir = cache_dir()
+    if len(cdir) > 0 {
+      key = cache_key(root, budget)
+      // build "<key>.pack" filename directly
+      fnbuf := alloc(u8, 24)
+      for i in 0..16 { fnbuf[i] = key[i] }
+      suf := ".pack"
+      for i in 0..5 { fnbuf[16 + i] = suf[i] }
+      cfile = join2(cdir, sub(fnbuf, 0, 21))
+      mark := arena_mark()
+      cached := readfile(cfile)
+      if len(cached) > 0 {
+        nl := 0
+        for nl < len(cached) && cached[nl] != 10 { nl += 1 }
+        meta := sub(cached, 0, nl)
+        if starts_ci(meta, "tokpack-cache-v1 used=") && nl + 1 < len(cached) {
+          rest := sub(meta, 22, len(meta))
+          sp := 0
+          for sp < len(rest) && rest[sp] != ' ' { sp += 1 }
+          cused := parse_i64(sub(rest, 0, sp))
+          cwhole := parse_i64(sub(rest, sp + 7, len(rest)))
+          print("# tokpack cache hit key="); print(key)
+          print(" used="); print(cused)
+          print(" whole="); print(cwhole)
+          saved := cwhole - cused
+          if saved < 0 { saved = 0 }
+          print(" saved~"); print(saved)
+          print(" tokens vs reading repo; tree unchanged\n")
+          print(sub(cached, nl + 1, len(cached)))
+          arena_reset(mark)
+          ret 0
+        }
+      }
+      arena_reset(mark)
+    }
+  }
   for fi in 0..g_nfiles { scan_file(fi) }
   for c in 0..g_nchunks { g_c_ord[c] = c }
   g_sort_mode = 1
@@ -649,39 +886,44 @@ fn main() -> i64 !io {
       selected += 1
     }
   }
-  print("# tokpack\n")
-  print("root: "); print(root); print("\n")
-  print("query: "); print(sub(g_query, 0, g_query_len)); print("\n")
-  print("budget: "); print(budget); print(" tokens; used: "); print(used); print("\n")
-  print("files scanned: "); print(g_scanned)
-  print("; skipped: "); print(g_skipped)
-  print("; chunks: "); print(selected); print(" of "); print(g_nchunks); print("\n")
-  print("whole repo: "); print(g_whole_tok); print(" tokens")
-  if g_whole_tok > 0 {
-    pct := used * 100 / g_whole_tok
-    if pct == 0 { print("; pack is <1% of repo") } else {
-      print("; pack is "); print(pct); print("% of repo")
+  if len(cfile) > 0 {
+    g_emit_buf = true
+    g_out_len = 0
+    g_out_over = false
+    emit_pack(root, budget, used, selected)
+    g_emit_buf = false
+    if g_out_over {
+      // pack too large to cache: emit directly, store nothing
+      emit_pack(root, budget, used, selected)
+    } else {
+      print(sub(g_out, 0, g_out_len))
+      mkdir_parents(cdir)
+      meta := alloc(u8, 96)
+      // build "tokpack-cache-v1 used=<used> whole=<whole>\n" + pack
+      head := "tokpack-cache-v1 used="
+      hn := 0
+      for i in 0..len(head) { meta[hn] = head[i]; hn += 1 }
+      digits := alloc(u8, 24)
+      dk := 0
+      m := used
+      if m == 0 { digits[dk] = '0'; dk += 1 }
+      for m > 0 { digits[dk] = u8(48 + m % 10); dk += 1; m = m / 10 }
+      for dk > 0 { dk -= 1; meta[hn] = digits[dk]; hn += 1 }
+      mid := " whole="
+      for i in 0..len(mid) { meta[hn] = mid[i]; hn += 1 }
+      dk = 0
+      m = g_whole_tok
+      if m == 0 { digits[dk] = '0'; dk += 1 }
+      for m > 0 { digits[dk] = u8(48 + m % 10); dk += 1; m = m / 10 }
+      for dk > 0 { dk -= 1; meta[hn] = digits[dk]; hn += 1 }
+      meta[hn] = 10; hn += 1
+      store := alloc(u8, hn + g_out_len)
+      for i in 0..hn { store[i] = meta[i] }
+      for i in 0..g_out_len { store[hn + i] = g_out[i] }
+      writefile(cfile, sub(store, 0, hn + g_out_len))
     }
-  }
-  print("\n")
-  print("token estimate: 1 per identifier/number run + 1 per punctuation byte\n")
-  for k in 0..g_nchunks {
-    c := g_c_ord[k]
-    if g_c_sel[c] == 0 { continue }
-    path := file_path(g_c_file[c])
-    mark := arena_mark()
-    data := readfile(path)
-    n := split_lines(data)
-    print("\n--- "); print(path); print(":")
-    print(g_c_start[c] + 1); print("-"); print(g_c_end[c] + 1)
-    print(" score="); print(g_c_score[c])
-    print(" tokens~"); print(g_c_tok[c]); print("\n")
-    end := g_c_end[c]
-    if end > n - 1 { end = n - 1 }
-    for ln in g_c_start[c]..end + 1 {
-      print(line_at(data, ln)); print("\n")
-    }
-    arena_reset(mark)
+  } else {
+    emit_pack(root, budget, used, selected)
   }
   ret 0
 }

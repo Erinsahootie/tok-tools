@@ -16,6 +16,8 @@ Written with the Python standard library only: no SDK, no
 | `tokpatch` | Anchored patch, verified all-or-nothing (dry-run default) | Edit without rewriting whole files; drift refuses safely |
 | `tokproof` | Run a command, tiny proof receipt + tree hash | Cite counts/hash instead of asserting tests pass |
 | `tokbrief` | llms.txt / AGENTS.md brief inside a token budget | Onboard the next AI without reading the repo |
+| `tokdiag` | Compiler/test log -> tiny structured JSON | Failures without the log around them |
+| `tokjanitor` | Read-only disk/cache survey, tiny structured report | Where space went, without pages of `du`; never deletes |
 | `tok_compile` | Tok source → RISC-V or x86-64 assembly | See exactly what Tok code becomes |
 | `tok_run` | Compile + run Tok natively, timeout, exit code | Verify Tok code instead of asserting it works |
 | `tok_reference` | Slice of the Tok-for-AI book by topic | Learn Tok on demand; the DO NOT EMIT list is load-bearing |
@@ -27,7 +29,7 @@ Needs Python 3, `clang`, and sibling checkouts:
 ```sh
 git clone https://github.com/Erinsahootie/tok-lang
 git clone https://github.com/Erinsahootie/tok-tools
-cd tok-tools && ./build.sh        # builds all seven Tok tools
+cd tok-tools && ./build.sh        # builds all eight Tok tools
 python3 mcp/tests/test_mcp.py     # protocol/tool checks
 ```
 
@@ -68,11 +70,24 @@ Optional hardening: set `TOK_MCP_ROOTS` to a `:`-separated
 allowlist of directories; `dir`/`path` arguments outside it are
 refused.
 
+First calls worth making: `tok_reference` (no topic = intro +
+section list) before writing any Tok, then `tokpack` on the repo
+you are about to touch instead of reading files. `tokpack`'s
+saved-pack cache is on by default over MCP too (`cache=false`
+bypasses, `cache_dir` overrides `~/.cache/tokpack`; a repeat on
+an unchanged tree returns a `cache hit` header + the cached
+pack). The copy-paste hard rules live in
+[../FOR-AI.md](../FOR-AI.md).
+
 ## Security — read this
 
 - Local stdio server: whoever launches it already has local access.
-- `tokpack` / `tokindex` / `tokdigest` / `tokbrief` read files
-  under the directories passed to them. Use `TOK_MCP_ROOTS`.
+- `tokpack` / `tokindex` / `tokdigest` / `tokbrief` / `tokdiag` /
+  `tokjanitor` read files under the directories passed to them
+  (`tokjanitor` is strictly read-only). `tokpack` also writes its
+  saved-pack cache (`~/.cache/tokpack` by default, or
+  `cache_dir`; `cache=false` writes nothing). Use
+  `TOK_MCP_ROOTS`.
 - **`tokpatch` writes** under its root, but only with
   `apply=true`; the default is a dry-run check that writes nothing.
   `tokbrief` writes only with `write=true` and refuses to overwrite

@@ -1,0 +1,577 @@
+// tokjanitor — context janitor, written in Tok.
+// Read-only disk/cache survey for AI readers: per-root totals,
+// biggest dirs/files, .git/target/node_modules/cache sizes and
+// top extensions in a tiny structured report, instead of pages
+// of du/find output. NEVER deletes or writes anything.
+// Symlinks are not followed; hardlinks count once per link.
+// Directory walking reaches libc through extern fn (same surface
+// as tokpack: opendir/readdir/lstat/memcpy), so the Windows shim
+// and the macOS offset patch in packaging apply unchanged.
+extern fn opendir(path:i64) -> i64 !io
+extern fn readdir(d:i64) -> i64 !io
+extern fn closedir(d:i64) -> i32 !io
+extern fn lstat(path:i64, buf:i64) -> i32 !io
+extern fn memcpy(dst:i64, src:i64, n:i64) -> i64
+
+g_pool := alloc(u8, 8388608)
+g_pool_used := 0
+g_d_off := alloc(i64, 131072)
+g_d_len := alloc(i64, 131072)
+g_d_bytes := alloc(i64, 131072)
+g_d_files := alloc(i64, 131072)
+g_d_cat := alloc(i64, 131072)
+g_d_root := alloc(u8, 131072)
+g_d_inspecial := alloc(u8, 131072)
+g_ndirs := 0
+g_dirs_capped := 0
+g_sort_tmp := alloc(i64, 131072)
+g_fpool := alloc(u8, 4194304)
+g_fpool_used := 0
+g_t_off := alloc(i64, 128)
+g_t_len := alloc(i64, 128)
+g_t_size := alloc(i64, 128)
+g_ntop := 0
+g_top_cap := 10
+g_epool := alloc(u8, 16384)
+g_epool_used := 0
+g_e_off := alloc(i64, 256)
+g_e_len := alloc(i64, 256)
+g_e_bytes := alloc(i64, 256)
+g_e_count := alloc(i64, 256)
+g_next := 0
+g_total_bytes := 0
+g_total_files := 0
+g_total_dirs := 0
+g_symlinks := 0
+g_unreadable := 0
+g_special_bytes := alloc(i64, 5)
+g_special_dirs := alloc(i64, 5)
+g_json := false
+
+fn eq(a:[]u8, b:[]u8) -> bool {
+  if len(a) != len(b) { ret false }
+  for i in 0..len(a) { if a[i] != b[i] { ret false } }
+  ret true
+}
+fn basename(a:[]u8) -> []u8 {
+  i := len(a) - 1
+  for i >= 0 {
+    if a[i] == '/' { ret sub(a, i + 1, len(a)) }
+    i -= 1
+  }
+  ret a
+}
+fn pool_copy(pool:[]u8, used:i64, a:[]u8) -> i64 {
+  if used + len(a) > len(pool) { ret -1 }
+  for i in 0..len(a) { pool[used + i] = a[i] }
+  ret used
+}
+fn stat_field(st:[]u8, off:i64, bytes:i64) -> i64 {
+  v := 0
+  mult := 1
+  for i in 0..bytes {
+    v += i64(st[off + i]) * mult
+    mult *= 256
+  }
+  ret v
+}
+// 1=.git 2=target 3=node_modules 4=cache-like, 0=ordinary
+fn category(name:[]u8) -> i64 {
+  if eq(name, ".git") { ret 1 }
+  if eq(name, "target") { ret 2 }
+  if eq(name, "node_modules") { ret 3 }
+  if eq(name, ".cache") || eq(name, "__pycache__") { ret 4 }
+  if eq(name, ".pytest_cache") || eq(name, ".mypy_cache") { ret 4 }
+  if eq(name, ".next") || eq(name, ".turbo") { ret 4 }
+  if eq(name, ".parcel-cache") || eq(name, ".tox") { ret 4 }
+  ret 0
+}
+fn cat_name(c:i64) -> []u8 {
+  if c == 1 { ret ".git" }
+  if c == 2 { ret "target" }
+  if c == 3 { ret "node_modules" }
+  ret "cache"
+}
+fn extension(path:[]u8) -> []u8 {
+  b := basename(path)
+  i := len(b) - 1
+  for i > 0 {
+    if b[i] == '.' {
+      if len(b) - i > 17 { ret "(long)" }
+      ret sub(b, i, len(b))
+    }
+    i -= 1
+  }
+  ret "(none)"
+}
+fn add_ext(path:[]u8, size:i64) {
+  e := extension(path)
+  for i in 0..g_next {
+    if eq(sub(g_epool, g_e_off[i], g_e_off[i] + g_e_len[i]), e) {
+      g_e_bytes[i] += size
+      g_e_count[i] += 1
+      ret;
+    }
+  }
+  if g_next >= 256 { ret; }
+  off := pool_copy(g_epool, g_epool_used, e)
+  if off < 0 { ret; }
+  g_e_off[g_next] = off
+  g_e_len[g_next] = len(e)
+  g_e_bytes[g_next] = size
+  g_e_count[g_next] = 1
+  g_epool_used += len(e)
+  g_next += 1
+}
+fn consider_top_file(path:[]u8, size:i64) {
+  if g_ntop >= g_top_cap && (g_top_cap == 0 || size <= g_t_size[g_ntop - 1]) {
+    ret;
+  }
+  off := pool_copy(g_fpool, g_fpool_used, path)
+  if off < 0 { ret; }
+  g_fpool_used += len(path)
+  pos := g_ntop
+  if pos >= g_top_cap { pos = g_top_cap - 1 }
+  for pos > 0 && g_t_size[pos - 1] < size {
+    g_t_off[pos] = g_t_off[pos - 1]
+    g_t_len[pos] = g_t_len[pos - 1]
+    g_t_size[pos] = g_t_size[pos - 1]
+    pos -= 1
+  }
+  g_t_off[pos] = off
+  g_t_len[pos] = len(path)
+  g_t_size[pos] = size
+  if g_ntop < g_top_cap { g_ntop += 1 }
+}
+fn add_dir(path:[]u8, cat:i64, is_root:bool, in_special:bool) -> i64 {
+  if g_ndirs >= 131072 { g_dirs_capped += 1; ret -1 }
+  off := pool_copy(g_pool, g_pool_used, path)
+  if off < 0 { g_dirs_capped += 1; ret -1 }
+  g_d_off[g_ndirs] = off
+  g_d_len[g_ndirs] = len(path)
+  g_d_bytes[g_ndirs] = 0
+  g_d_files[g_ndirs] = 0
+  g_d_cat[g_ndirs] = cat
+  if is_root { g_d_root[g_ndirs] = 1 }
+  if in_special { g_d_inspecial[g_ndirs] = 1 }
+  g_pool_used += len(path)
+  g_ndirs += 1
+  ret g_ndirs - 1
+}
+// Returns subtree bytes; file/dir counts accumulate in globals.
+// parent_special: an ancestor is a .git/target/... dir, so this
+// dir is totalled but not listed as a top dir. The topmost
+// special dir itself IS listed and aggregated into its category.
+fn walk(dir:[]u8, depth:i64, cat:i64, parent_special:bool, is_root:bool) -> i64 !io {
+  idx := add_dir(dir, cat, is_root, parent_special)
+  files_before := g_total_files
+  total := 0
+  if depth > 64 {
+    g_unreadable += 1
+    if idx >= 0 { g_d_bytes[idx] = 0 }
+    ret 0
+  }
+  mark := arena_mark()
+  d := opendir(addr(dir))
+  if d == 0 {
+    g_unreadable += 1
+    arena_reset(mark)
+    ret 0
+  }
+  namebuf := alloc(u8, 512)
+  for true {
+    e := readdir(d)
+    if e == 0 { break }
+    // glibc dirent: d_reclen u16 at 16, d_type at 18, d_name
+    // at 19 (Linux x86-64; the macOS build patches 18->20 and
+    // reclen-18 -> reclen-20; d_reclen is at 16 on both).
+    // Copy only within d_reclen (see pack.tok).
+    memcpy(addr(namebuf), e + 16, 2)
+    reclen := i64(namebuf[0]) + i64(namebuf[1]) * 256
+    ncopy := reclen - 18
+    if ncopy > 256 { ncopy = 256 }
+    if ncopy < 2 { continue }
+    memcpy(addr(namebuf), e + 18, ncopy)
+    namebuf[ncopy] = 0
+    nl := 0
+    for nl < 255 && namebuf[1 + nl] != 0 { nl += 1 }
+    name := sub(namebuf, 1, 1 + nl)
+    if eq(name, ".") || eq(name, "..") { continue }
+    emark := arena_mark()
+    child := alloc(u8, len(dir) + nl + 2)
+    cn := 0
+    for i in 0..len(dir) { child[cn] = dir[i]; cn += 1 }
+    if cn > 0 && child[cn - 1] != '/' { child[cn] = '/'; cn += 1 }
+    for i in 0..nl { child[cn] = name[i]; cn += 1 }
+    child[cn] = 0
+    cpath := sub(child, 0, cn)
+    st := alloc(u8, 256)
+    if lstat(addr(cpath), addr(st)) != 0 {
+      g_unreadable += 1
+      arena_reset(emark)
+      continue
+    }
+    mode := stat_field(st, 24, 4)
+    ftype := (mode % 65536) / 4096
+    size := stat_field(st, 48, 8)
+    if ftype == 4 {
+      g_total_dirs += 1
+      ccat := category(name)
+      sub_bytes := walk(cpath, depth + 1, ccat, parent_special || cat > 0, false)
+      total += sub_bytes
+      if ccat > 0 && !parent_special && cat == 0 {
+        g_special_bytes[ccat] += sub_bytes
+        g_special_dirs[ccat] += 1
+      }
+    } else if ftype == 8 {
+      g_total_files += 1
+      g_total_bytes += size
+      total += size
+      add_ext(cpath, size)
+      consider_top_file(cpath, size)
+    } else if ftype == 10 {
+      g_symlinks += 1
+      g_total_bytes += size
+      total += size
+    } else {
+      g_total_bytes += size
+      total += size
+    }
+    arena_reset(emark)
+  }
+  closedir(d)
+  arena_reset(mark)
+  if idx >= 0 {
+    g_d_bytes[idx] = total
+    g_d_files[idx] = g_total_files - files_before
+  }
+  ret total
+}
+fn cmp_dir(a:i64, b:i64) -> i64 {
+  if g_d_bytes[a] != g_d_bytes[b] {
+    if g_d_bytes[a] > g_d_bytes[b] { ret -1 }
+    ret 1
+  }
+  ret 0
+}
+fn msort(ord:[]i64, lo:i64, hi:i64) {
+  if hi - lo < 2 { ret; }
+  mid := (lo + hi) / 2
+  msort(ord, lo, mid)
+  msort(ord, mid, hi)
+  i := lo
+  j := mid
+  k := lo
+  for i < mid && j < hi {
+    if cmp_dir(ord[i], ord[j]) <= 0 {
+      g_sort_tmp[k] = ord[i]; i += 1
+    } else {
+      g_sort_tmp[k] = ord[j]; j += 1
+    }
+    k += 1
+  }
+  for i < mid { g_sort_tmp[k] = ord[i]; i += 1; k += 1 }
+  for j < hi { g_sort_tmp[k] = ord[j]; j += 1; k += 1 }
+  for t in lo..hi { ord[t] = g_sort_tmp[t] }
+}
+fn fmt_size(n:i64, buf:[]u8) -> []u8 {
+  units := "B KiB MiB GiB TiB"
+  unit := 1
+  ui := 0
+  for n / unit >= 1024 && ui < 4 {
+    unit *= 1024
+    ui += 1
+  }
+  // one decimal: value10 = round(n * 10 / unit), overflow-safe-ish
+  whole := n / unit
+  rem := n % unit
+  tenth := (rem * 10 + unit / 2) / unit
+  if tenth == 10 { whole += 1; tenth = 0 }
+  k := 0
+  digits := alloc(u8, 24)
+  dk := 0
+  m := whole
+  if m == 0 { digits[dk] = '0'; dk += 1 }
+  for m > 0 { digits[dk] = u8(48 + m % 10); dk += 1; m = m / 10 }
+  for dk > 0 { dk -= 1; buf[k] = digits[dk]; k += 1 }
+  if ui > 0 {
+    buf[k] = '.'; k += 1
+    buf[k] = u8(48 + tenth); k += 1
+  }
+  buf[k] = ' '; k += 1
+  // unit name ui-th word of units
+  i := 0
+  seen := 0
+  for i < len(units) {
+    j := i
+    for j < len(units) && units[j] != ' ' { j += 1 }
+    if seen == ui {
+      for t in i..j { buf[k] = units[t]; k += 1 }
+      break
+    }
+    seen += 1
+    i = j + 1
+  }
+  ret sub(buf, 0, k)
+}
+fn print_size(n:i64) !io {
+  buf := alloc(u8, 32)
+  print(fmt_size(n, buf))
+}
+fn json_str(s:[]u8) !io {
+  print("\"")
+  for i in 0..len(s) {
+    c := s[i]
+    if c == '"' { print("\\\"") }
+    else if c == 92 { print("\\\\") }
+    else if c < 32 { print(" ") }
+    else { print(sub(s, i, i + 1)) }
+  }
+  print("\"")
+}
+fn usage() !io {
+  eprint("usage: tokjanitor [DIR...] [--top N] [--budget N] [--json]\n")
+  eprint("       tokjanitor --selftest | --help | --version\n")
+  eprint("Read-only disk/cache survey: totals, biggest dirs/files,\n")
+  eprint(".git/target/node_modules/cache sizes, top extensions.\n")
+  eprint("Never deletes. Default DIR is '.'; --budget approx tokens.\n")
+}
+fn parse_i64(a:[]u8) -> i64 {
+  n := 0
+  if len(a) == 0 { ret -1 }
+  for i in 0..len(a) {
+    if a[i] < '0' || a[i] > '9' { ret -1 }
+    n = n * 10 + i64(a[i] - '0')
+  }
+  ret n
+}
+fn selftest() -> i64 !io {
+  fails := 0
+  buf := alloc(u8, 32)
+  if !eq(fmt_size(512, buf), "512 B") { fails += 1; eprint("FAIL fmt B\n") }
+  if !eq(fmt_size(1536, buf), "1.5 KiB") { fails += 1; eprint("FAIL fmt KiB\n") }
+  if !eq(fmt_size(1073741824, buf), "1.0 GiB") { fails += 1; eprint("FAIL fmt GiB\n") }
+  if category(".git") != 1 || category("target") != 2 { fails += 1; eprint("FAIL cat\n") }
+  if category("node_modules") != 3 || category("__pycache__") != 4 { fails += 1; eprint("FAIL cat2\n") }
+  if category("src") != 0 { fails += 1; eprint("FAIL cat3\n") }
+  if !eq(extension("a/b.rs"), ".rs") { fails += 1; eprint("FAIL ext\n") }
+  if !eq(extension("a/Makefile"), "(none)") { fails += 1; eprint("FAIL ext2\n") }
+  if !eq(extension("a/.gitignore"), "(none)") { fails += 1; eprint("FAIL ext3\n") }
+  if parse_i64("42") != 42 || parse_i64("x") != -1 { fails += 1; eprint("FAIL parse\n") }
+  if fails == 0 { print("selftest: all passed\n"); ret 0 }
+  eprint("selftest: failures\n")
+  ret 1
+}
+fn main() -> i64 !io {
+  roots := alloc(u8, 32768)
+  root_off := alloc(i64, 32)
+  root_len := alloc(i64, 32)
+  root_bytes := alloc(i64, 32)
+  nroots := 0
+  roots_used := 0
+  top_set := false
+  budget := 0
+  i := 1
+  for i < nargs() {
+    a := arg(i)
+    if eq(a, "--version") { print("tokjanitor 0.2.0\n"); ret 0 }
+    else if eq(a, "--help") || eq(a, "-h") { usage(); ret 0 }
+    else if eq(a, "--selftest") { ret selftest() }
+    else if eq(a, "--json") { g_json = true; i += 1 }
+    else if eq(a, "--top") {
+      if i + 1 >= nargs() { usage(); ret 2 }
+      g_top_cap = parse_i64(arg(i + 1))
+      if g_top_cap < 1 || g_top_cap > 100 { eprint("tokjanitor: --top needs 1..100\n"); ret 2 }
+      top_set = true
+      i += 2
+    } else if eq(a, "--budget") {
+      if i + 1 >= nargs() { usage(); ret 2 }
+      budget = parse_i64(arg(i + 1))
+      if budget < 100 { eprint("tokjanitor: --budget needs an integer >= 100\n"); ret 2 }
+      i += 2
+    } else if len(a) > 1 && a[0] == '-' && a[1] == '-' {
+      eprint("tokjanitor: unknown option "); eprint(a); eprint("\n")
+      usage()
+      ret 2
+    } else {
+      if nroots >= 32 { eprint("tokjanitor: at most 32 roots\n"); ret 2 }
+      off := pool_copy(roots, roots_used, a)
+      if off < 0 { eprint("tokjanitor: root path too long\n"); ret 2 }
+      root_off[nroots] = off
+      root_len[nroots] = len(a)
+      roots_used += len(a)
+      nroots += 1
+      i += 1
+    }
+  }
+  if budget > 0 && !top_set {
+    g_top_cap = budget / 45
+    if g_top_cap < 3 { g_top_cap = 3 }
+    if g_top_cap > 50 { g_top_cap = 50 }
+  }
+  if nroots == 0 {
+    roots[0] = '.'
+    root_off[0] = 0
+    root_len[0] = 1
+    nroots = 1
+  }
+  for r in 0..nroots {
+    root := sub(roots, root_off[r], root_off[r] + root_len[r])
+    mark := arena_mark()
+    buf := alloc(u8, len(root) + 2)
+    for t in 0..len(root) { buf[t] = root[t] }
+    buf[len(root)] = 0
+    rpath := sub(buf, 0, len(root))
+    st := alloc(u8, 256)
+    if lstat(addr(rpath), addr(st)) != 0 {
+      eprint("tokjanitor: cannot read "); eprint(root); eprint("\n")
+      arena_reset(mark)
+      ret 1
+    }
+    mode := stat_field(st, 24, 4)
+    ftype := (mode % 65536) / 4096
+    if ftype == 8 {
+      size := stat_field(st, 48, 8)
+      g_total_files += 1
+      g_total_bytes += size
+      add_ext(rpath, size)
+      consider_top_file(rpath, size)
+      root_bytes[r] = size
+    } else if ftype == 4 {
+      g_total_dirs += 1
+      rcat := category(basename(rpath))
+      root_bytes[r] = walk(rpath, 0, rcat, false, true)
+      if rcat > 0 {
+        g_special_bytes[rcat] += root_bytes[r]
+        g_special_dirs[rcat] += 1
+      }
+    } else {
+      eprint("tokjanitor: not a file or directory: "); eprint(root); eprint("\n")
+      arena_reset(mark)
+      ret 1
+    }
+    arena_reset(mark)
+  }
+  // sort dirs by subtree bytes desc
+  ord := alloc(i64, 131072)
+  for t in 0..g_ndirs { ord[t] = t }
+  msort(ord, 0, g_ndirs)
+  // sort extensions by bytes desc (insertion, <=256)
+  eord := alloc(i64, 256)
+  for t in 0..g_next { eord[t] = t }
+  for a in 1..g_next {
+    v := eord[a]
+    b := a
+    for b > 0 && g_e_bytes[eord[b - 1]] < g_e_bytes[v] {
+      eord[b] = eord[b - 1]
+      b -= 1
+    }
+    eord[b] = v
+  }
+  if g_json {
+    print("{\"roots\":[")
+    for r in 0..nroots {
+      if r > 0 { print(",") }
+      print("{\"path\":")
+      json_str(sub(roots, root_off[r], root_off[r] + root_len[r]))
+      print(",\"bytes\":"); print(root_bytes[r]); print("}")
+    }
+    print("],\"total_bytes\":"); print(g_total_bytes)
+    print(",\"files\":"); print(g_total_files)
+    print(",\"dirs\":"); print(g_total_dirs)
+    print(",\"symlinks\":"); print(g_symlinks)
+    print(",\"unreadable\":"); print(g_unreadable)
+    print(",\"special\":{")
+    for c in 1..5 {
+      if c > 1 { print(",") }
+      json_str(cat_name(c))
+      print(":{\"bytes\":"); print(g_special_bytes[c])
+      print(",\"dirs\":"); print(g_special_dirs[c]); print("}")
+    }
+    print("},\"top_dirs\":[")
+    shown := 0
+    for k in 0..g_ndirs {
+      idx := ord[k]
+      if g_d_root[idx] == 1 || g_d_inspecial[idx] == 1 { continue }
+      if shown >= g_top_cap { break }
+      if shown > 0 { print(",") }
+      print("{\"path\":")
+      json_str(sub(g_pool, g_d_off[idx], g_d_off[idx] + g_d_len[idx]))
+      print(",\"bytes\":"); print(g_d_bytes[idx])
+      print(",\"files\":"); print(g_d_files[idx]); print("}")
+      shown += 1
+    }
+    print("],\"top_files\":[")
+    for t in 0..g_ntop {
+      if t > 0 { print(",") }
+      print("{\"path\":")
+      json_str(sub(g_fpool, g_t_off[t], g_t_off[t] + g_t_len[t]))
+      print(",\"bytes\":"); print(g_t_size[t]); print("}")
+    }
+    print("],\"top_extensions\":[")
+    eshow := g_next
+    if eshow > 8 { eshow = 8 }
+    for t in 0..eshow {
+      idx := eord[t]
+      if t > 0 { print(",") }
+      print("{\"ext\":")
+      json_str(sub(g_epool, g_e_off[idx], g_e_off[idx] + g_e_len[idx]))
+      print(",\"bytes\":"); print(g_e_bytes[idx])
+      print(",\"files\":"); print(g_e_count[idx]); print("}")
+    }
+    print("]}\n")
+    ret 0
+  }
+  print("# tokjanitor (read-only; nothing deleted)\n")
+  for r in 0..nroots {
+    print("root: "); print(sub(roots, root_off[r], root_off[r] + root_len[r]))
+    print(" "); print_size(root_bytes[r])
+    print(" ("); print(root_bytes[r]); print(" bytes)\n")
+  }
+  print("total: "); print_size(g_total_bytes)
+  print(" files="); print(g_total_files)
+  print(" dirs="); print(g_total_dirs)
+  print(" symlinks="); print(g_symlinks)
+  print(" unreadable="); print(g_unreadable)
+  if g_dirs_capped > 0 {
+    print(" dirs_capped="); print(g_dirs_capped)
+  }
+  print("\n")
+  print("special:")
+  for c in 1..5 {
+    print(" "); print(cat_name(c)); print("=")
+    print_size(g_special_bytes[c])
+    print("("); print(g_special_dirs[c]); print(")")
+  }
+  print("\n")
+  print("top dirs:\n")
+  shown := 0
+  for k in 0..g_ndirs {
+    idx := ord[k]
+    if g_d_root[idx] == 1 || g_d_inspecial[idx] == 1 { continue }
+    if shown >= g_top_cap { break }
+    print("  "); print_size(g_d_bytes[idx])
+    print(" files="); print(g_d_files[idx]); print(" ")
+    print(sub(g_pool, g_d_off[idx], g_d_off[idx] + g_d_len[idx]))
+    print("\n")
+    shown += 1
+  }
+  print("top files:\n")
+  for t in 0..g_ntop {
+    print("  "); print_size(g_t_size[t]); print(" ")
+    print(sub(g_fpool, g_t_off[t], g_t_off[t] + g_t_len[t]))
+    print("\n")
+  }
+  print("top extensions:")
+  eshow := g_next
+  if eshow > 8 { eshow = 8 }
+  for t in 0..eshow {
+    idx := eord[t]
+    print(" "); print(sub(g_epool, g_e_off[idx], g_e_off[idx] + g_e_len[idx]))
+    print("="); print_size(g_e_bytes[idx])
+    print("("); print(g_e_count[idx]); print(")")
+  }
+  print("\n")
+  print("note: symlinks not followed; hardlinks counted per link; sizes are file bytes, not disk blocks\n")
+  ret 0
+}

@@ -17,8 +17,35 @@ provenance. Every token earns its place.
 
 Options: `--budget N` (default 8000, min 100), `--query "words"`
 (repeatable; extra bare words join the query),
-`--max-file-bytes N` (default 2 MiB). Exit 0 ok, 1 unreadable
-root, 2 usage error.
+`--max-file-bytes N` (default 2 MiB), `--no-cache`,
+`--cache-dir DIR`. Exit 0 ok, 1 unreadable root, 2 usage error.
+
+## Saved-pack cache
+
+On by default (`~/.cache/tokpack`, override `--cache-dir`,
+disable `--no-cache`). The key is an FNV-1a hash of the tool
+version + root + raw query + budget + max-file-bytes +
+skipped/file counts + every candidate file's path, size and
+**content** (sorted order). Any relevant change — edit, add,
+remove, rename, a `.gitignore` change that alters the candidate
+set, an option change — yields a different key, so a hit can
+never serve a stale pack. Conservative the other way: a
+differently spelled root/query with the same meaning misses
+rather than hits wrongly.
+
+A hit prints one header line, then the cached pack verbatim:
+
+```
+# tokpack cache hit key=daf340c307873c13 used=169 whole=747362 saved~747193 tokens vs reading repo; tree unchanged
+```
+
+(`saved~` = whole-repo tokens − pack tokens, clamped at 0.)
+Honest scope: a hit still reads candidate files to hash their
+contents — the saving is tokens and the re-scan/scoring, not
+disk IO. Packs over the 8 MiB output buffer are emitted
+directly and not cached. Keep the cache dir outside the packed
+root (the default is); if it must live inside, name it
+`.tokpack-cache`, which the walker skips.
 
 ## How it scores
 

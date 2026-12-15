@@ -1,15 +1,20 @@
 # AGENTS.md — tok-tools, for coding AIs
 
-AI tools written in Tok: tokpack (context packer), tokindex
-(codebase indexer), tokdigest (log digester), tokpatch (anchored
-patcher), tokproof (proof receipts), tokbrief (repo briefs), tokdiag (log -> JSON diagnostics), plus
-an MCP server exposing them and the Tok compiler to other AIs. MIT.
+AI tools written in Tok: tokpack (context packer, saved-pack
+cache), tokindex (codebase indexer), tokdigest (log digester),
+tokpatch (anchored patcher), tokproof (proof receipts), tokbrief
+(repo briefs), tokdiag (log -> JSON diagnostics), tokjanitor
+(read-only disk/cache survey), plus an MCP server exposing them
+and the Tok compiler to other AIs. MIT. Copy-paste hard rules
+for other projects: FOR-AI.md.
 
 ## Use these instead of burning context
 
 - Understanding/fixing something in a repo: `tokpack` first —
   `./tokpack <dir> --budget 4000 --query "keywords from task"`.
-  Do not read whole files when a pack answers it.
+  Do not read whole files when a pack answers it. Saved-pack
+  cache is on by default (content-hash keyed; `--no-cache` to
+  bypass) — a "cache hit" header means the tree is unchanged.
 - Before changing a symbol: `./tokindex <dir> blast <name>` for
   callers/blast radius; `def`/`refs`/`callers`/`stats` as needed.
   Heuristic parsing: verify before surgery.
@@ -22,6 +27,8 @@ an MCP server exposing them and the Tok compiler to other AIs. MIT.
   cite the receipt (counts + tree hash), not the raw log.
 - Onboarding a repo: `./tokbrief <dir> --budget 1200` (stdout);
   `--write` only when asked, never clobber an existing brief.
+- Disk/cache questions: `./tokjanitor <dir...>` instead of
+  du/find output. Read-only; it never deletes.
 - If you have MCP, connect `mcp/tok_mcp_server.py` (config in
   mcp/README.md) and call the same tools natively, plus
   `tok_reference` before writing Tok, `tok_compile`/`tok_run`
@@ -33,17 +40,17 @@ an MCP server exposing them and the Tok compiler to other AIs. MIT.
 Needs sibling `../tok-lang` (override `TOK_LANG=`), Python 3, clang.
 
 ```sh
-./build.sh                 # tokc.py compiles all seven .tok tools
+./build.sh                 # tokc.py compiles all eight .tok tools
 ./build.sh --selfhost      # self-hosted Tok compiler compiles them
 python3 tests/run_tests.py       # tool integration checks
 python3 mcp/tests/test_mcp.py    # MCP protocol + tool checks
-for t in tokpack tokindex tokdigest tokpatch tokproof tokbrief tokdiag; do ./$t --selftest; done
+for t in tokpack tokindex tokdigest tokpatch tokproof tokbrief tokdiag tokjanitor; do ./$t --selftest; done
 ```
 
 ## Changing the tools
 
 Sources are `pack.tok`, `index.tok`, `digest.tok`, `patch.tok`,
-`proof.tok`, `brief.tok`. The tools predate Tok modules (`use`), so the shared core
+`proof.tok`, `brief.tok`, `diag.tok`, `janitor.tok`. The tools predate Tok modules (`use`), so the shared core
 (directory walking via `extern fn` libc, string helpers, sorting)
 is duplicated in pack/index/proof/brief —
 keep copies in sync. Read `../tok-lang/book/Tok-for-AI.md`

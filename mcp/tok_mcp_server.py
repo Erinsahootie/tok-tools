@@ -12,6 +12,8 @@ for the Tok language itself:
   tokpatch      apply a tiny anchored patch, all-or-nothing
   tokproof      run a command, return a tiny proof receipt
   tokbrief      generate an llms.txt / AGENTS.md repo brief in budget
+  tokdiag       compiler/test log -> tiny structured JSON
+  tokjanitor    read-only disk/cache survey, tiny structured report
   tok_compile   Tok source -> RISC-V or x86-64 assembly
   tok_run       compile + run Tok source natively (x86-64)
   tok_reference slice of the Tok-for-AI book, on demand
@@ -98,7 +100,7 @@ def check_root(path):
 def ensure_binaries():
     bins = {n: TOOLS_DIR / n for n in ("tokpack", "tokindex", "tokdigest",
                                        "tokpatch", "tokproof", "tokbrief",
-                                       "tokdiag")}
+                                       "tokdiag", "tokjanitor")}
     missing = [n for n, p in bins.items() if not (p.is_file() and os.access(p, os.X_OK))]
     if missing and not os.environ.get("TOK_MCP_NO_AUTOBUILD"):
         build = TOOLS_DIR / "build.sh"
@@ -167,6 +169,16 @@ def t_tokpack(a):
         if not isinstance(q, str):
             raise ToolError("query must be a string")
         cmd += ["--query", q]
+    cache = a.get("cache", True)
+    if not isinstance(cache, bool):
+        raise ToolError("cache must be a boolean")
+    if not cache:
+        cmd.append("--no-cache")
+    cache_dir = a.get("cache_dir")
+    if cache_dir is not None:
+        if not isinstance(cache_dir, str) or not cache_dir:
+            raise ToolError("cache_dir must be a non-empty string")
+        cmd += ["--cache-dir", str(check_root(cache_dir))]
     return tool_result_from_process(run_cmd(cmd, timeout=120), "tokpack")
 
 
@@ -306,6 +318,47 @@ def t_tokdiag(a):
         raise ToolError(f"log is not a file: {p}")
     return tool_result_from_process(
         run_cmd([str(bins["tokdiag"]), str(p)], timeout=60), "tokdiag")
+
+
+def t_tokjanitor(a):
+    bins = ensure_binaries()
+    dirs = a.get("dirs")
+    if dirs is None:
+        dirs = [a.get("dir") or "."]
+    if (not isinstance(dirs, list) or not dirs or len(dirs) > 32
+            or not all(isinstance(x, str) and x for x in dirs)):
+        raise ToolError("dirs must be a non-empty array of up to 32 strings")
+    cmd = [str(bins["tokjanitor"])]
+    for d in dirs:
+        p = check_root(d)
+        if not p.exists():
+            raise ToolError(f"path does not exist: {p}")
+        cmd.append(str(p))
+    top = a.get("top")
+    if top is not None:
+        if not isinstance(top, int) or isinstance(top, bool) or not 1 <= top <= 100:
+            raise ToolError("top must be an integer 1..100")
+        cmd += ["--top", str(top)]
+    budget = a.get("budget")
+    if budget is not None:
+        if not isinstance(budget, int) or isinstance(budget, bool) or budget < 100:
+            raise ToolError("budget must be an integer >= 100")
+        cmd += ["--budget", str(budget)]
+    json_out = a.get("json", False)
+    if not isinstance(json_out, bool):
+        raise ToolError("json must be a boolean")
+    if json_out:
+        cmd.append("--json")
+    r = run_cmd(cmd, timeout=300)
+    structured = {"exit_code": r.returncode, "stdout": r.stdout,
+                  "stderr": r.stderr}
+    if json_out and r.returncode == 0:
+        try:
+            structured["report"] = json.loads(r.stdout)
+        except (ValueError, TypeError):
+            pass
+    text = r.stdout + (r.stderr if r.stderr.strip() else "")
+    return result(text, structured, is_error=r.returncode != 0)
 
 
 def tokc_path():
@@ -460,13 +513,22 @@ TOOLS = [
             "Returns scored line windows with path:start-end provenance, "
             "deterministically. Measured: a 747k-token repo packed to "
             "3,987 tokens for a PMP query (~187x). Token estimate is "
-            "lexical, approximate vs vendor BPE — leave headroom."),
+            "lexical, approximate vs vendor BPE — leave headroom. "
+            "Saved-pack cache is ON by default: keyed by query+options+"
+            "content hash of candidate files, so a repeat on an "
+            "unchanged tree returns the cached pack with a 'cache hit' "
+            "header and any relevant edit invalidates it. cache=false "
+            "bypasses; cache_dir overrides ~/.cache/tokpack."),
         "inputSchema": {"type": "object", "properties": {
             "dir": {"type": "string", "description": "Repository/directory to pack"},
             "query": {"type": "string",
                       "description": "Keywords from the task, e.g. 'arena reset exhausted'"},
             "budget": {"type": "integer", "minimum": 100, "default": 4000,
-                       "description": "Token budget for the pack"}},
+                       "description": "Token budget for the pack"},
+            "cache": {"type": "boolean", "default": True,
+                      "description": "Saved-pack cache (content-hash keyed)"},
+            "cache_dir": {"type": "string",
+                          "description": "Cache directory override"}},
             "required": ["dir"]},
         "handler": t_tokpack,
     },
@@ -593,6 +655,30 @@ TOOLS = [
         "handler": t_tokdiag,
     },
     {
+        "name": "tokjanitor",
+        "description": (
+            "Read-only disk/cache survey ('context janitor'): per-root "
+            "totals, biggest dirs and files, .git/target/node_modules/"
+            "cache sizes, file counts and top extensions in one tiny "
+            "structured report. Use INSTEAD of du/find output when "
+            "cleaning up or asking where space went. Never deletes or "
+            "writes anything; symlinks not followed; sizes are file "
+            "bytes, not disk blocks. json=true returns structured "
+            "report fields."),
+        "inputSchema": {"type": "object", "properties": {
+            "dirs": {"type": "array", "items": {"type": "string"},
+                     "description": "Roots to survey (default ['.'])"},
+            "dir": {"type": "string",
+                    "description": "Single root, alternative to dirs"},
+            "top": {"type": "integer", "minimum": 1, "maximum": 100,
+                    "description": "Top dirs/files to list (default 10)"},
+            "budget": {"type": "integer", "minimum": 100,
+                       "description": "Approx token budget; sizes top lists"},
+            "json": {"type": "boolean", "default": False}},
+            "required": []},
+        "handler": t_tokjanitor,
+    },
+    {
         "name": "tok_compile",
         "description": (
             "Compile Tok source to source-annotated assembly (RISC-V or "
@@ -672,7 +758,8 @@ def handle(msg):
                 "whole repos, tokindex before changing a symbol, "
                 "tokdigest over raw logs, tokpatch (dry-run first) over "
                 "rewriting files, tokproof receipts over asserting tests "
-                "pass, tokbrief to onboard. Call tok_reference before "
+                "pass, tokbrief to onboard, tokjanitor instead of du. "
+                "Call tok_reference before "
                 "writing Tok code; verify with tok_run."),
         })
     if method == "ping":

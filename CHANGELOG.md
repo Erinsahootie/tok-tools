@@ -5,6 +5,19 @@ minor = feature stage, major = breaking), one version across
 the whole Tok family, recorded in `VERSION`. Full family
 changelog: tok-lang `CHANGELOG.md`.
 
+## Unreleased
+
+- tokpack saved-pack cache (on by default, `--no-cache` /
+  `--cache-dir`): keyed by query+options+content hash of
+  candidate files; repeat on an unchanged tree returns the
+  cached pack with a cache-hit header, any relevant edit
+  invalidates. MCP `tokpack` gains `cache`/`cache_dir`.
+- tokjanitor, eighth tool: read-only disk/cache survey (totals,
+  biggest dirs/files, .git/target/node_modules/cache sizes, top
+  extensions; human + `--json`), MCP tool #11.
+- FOR-AI.md: copy-paste token-saver hard rules for other AIs'
+  AGENTS.md.
+
 ## 0.2.0 — 2026-12-15
 
 - tokpatch, tokproof, tokbrief (anchored patches, proof

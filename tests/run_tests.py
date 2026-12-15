@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Integration tests for the seven Tok AI tools.
+"""Integration tests for the eight Tok AI tools.
 
-Builds all seven with tokc.py into a temp dir, creates synthetic
+Builds all eight with tokc.py into a temp dir, creates synthetic
 fixtures, and asserts behaviour. Exit 0 iff all checks pass.
 """
 import os, subprocess, sys, tempfile, pathlib
@@ -28,7 +28,7 @@ with tempfile.TemporaryDirectory() as td:
     bins = {}
     for t, out in [("pack", "tokpack"), ("index", "tokindex"), ("digest", "tokdigest"),
          ("patch", "tokpatch"), ("proof", "tokproof"), ("brief", "tokbrief"),
-         ("diag", "tokdiag")]:
+         ("diag", "tokdiag"), ("janitor", "tokjanitor")]:
         r = run([sys.executable, str(TOK / "tokc.py"), str(ROOT / f"{t}.tok"),
                  "--target", "x86_64", "--elf", "-o", str(td / f"{out}.elf")])
         check(f"build-{out}", r.returncode == 0, r.stderr[-300:])
@@ -59,9 +59,9 @@ with tempfile.TemporaryDirectory() as td:
     (repo / ".gitignore").write_text("ignored.rs\n")
 
     # tokpack
-    r1 = run([bins["tokpack"], str(repo), "--budget", "600",
+    r1 = run([bins["tokpack"], str(repo), "--budget", "600", "--no-cache",
               "--query", "arena reset exhausted"])
-    r2 = run([bins["tokpack"], str(repo), "--budget", "600",
+    r2 = run([bins["tokpack"], str(repo), "--budget", "600", "--no-cache",
               "--query", "arena reset exhausted"])
     check("pack-exit", r1.returncode == 0, r1.stderr)
     check("pack-deterministic", r1.stdout == r2.stdout)
@@ -258,6 +258,97 @@ with tempfile.TemporaryDirectory() as td:
     r = run([bins["tokdiag"], str(td / "missing.log")])
     check("diag-missing-file", r.returncode == 1, f"rc={r.returncode}")
 
+
+    # --- tokpack saved-pack cache ---
+    cache_dir = td / "packcache"
+    args = [bins["tokpack"], str(repo), "--budget", "600",
+            "--query", "arena reset exhausted",
+            "--cache-dir", str(cache_dir)]
+    r1 = run(args)
+    check("pack-cache-miss-first", r1.returncode == 0
+          and "cache hit" not in r1.stdout, r1.stdout[:200])
+    check("pack-cache-stored", cache_dir.is_dir()
+          and len(list(cache_dir.glob("*.pack"))) == 1)
+    r2 = run(args)
+    check("pack-cache-hit", r2.returncode == 0
+          and r2.stdout.startswith("# tokpack cache hit key=")
+          and "saved~" in r2.stdout.splitlines()[0]
+          and "tree unchanged" in r2.stdout.splitlines()[0], r2.stdout[:200])
+    check("pack-cache-hit-same-pack",
+          r2.stdout.split("\n", 1)[1] == r1.stdout)
+    # content edit invalidates
+    main_rs = repo / "src" / "main.rs"
+    orig = main_rs.read_text()
+    main_rs.write_text(orig + "// changed\n")
+    r3 = run(args)
+    check("pack-cache-invalidated-by-edit", "cache hit" not in r3.stdout
+          and len(list(cache_dir.glob("*.pack"))) == 2, r3.stdout[:200])
+    main_rs.write_text(orig)
+    r4 = run(args)
+    check("pack-cache-hit-after-restore", "cache hit" in r4.stdout.splitlines()[0])
+    # option change misses
+    r5 = run([bins["tokpack"], str(repo), "--budget", "700",
+              "--query", "arena reset exhausted",
+              "--cache-dir", str(cache_dir)])
+    check("pack-cache-option-miss", "cache hit" not in r5.stdout)
+    # added file invalidates
+    (repo / "src" / "new.rs").write_text("pub fn arena_new() {}\n")
+    r6 = run(args)
+    check("pack-cache-invalidated-by-add", "cache hit" not in r6.stdout)
+    (repo / "src" / "new.rs").unlink()
+    # --no-cache neither reads nor writes
+    before = sorted(p.name for p in cache_dir.glob("*.pack"))
+    r7 = run([bins["tokpack"], str(repo), "--budget", "600",
+              "--query", "arena reset exhausted", "--no-cache",
+              "--cache-dir", str(cache_dir)])
+    check("pack-no-cache", "cache hit" not in r7.stdout
+          and sorted(p.name for p in cache_dir.glob("*.pack")) == before)
+
+    # --- tokjanitor ---
+    jan = td / "janwork"
+    (jan / "src").mkdir(parents=True)
+    (jan / "target" / "debug").mkdir(parents=True)
+    (jan / "node_modules" / "pkg").mkdir(parents=True)
+    (jan / ".git" / "objects").mkdir(parents=True)
+    (jan / "__pycache__").mkdir()
+    (jan / "src" / "a.rs").write_bytes(b"x" * 3000)
+    (jan / "src" / "b.rs").write_bytes(b"y" * 1000)
+    (jan / "target" / "debug" / "app").write_bytes(b"z" * 50000)
+    (jan / "node_modules" / "pkg" / "index.js").write_bytes(b"j" * 20000)
+    (jan / ".git" / "objects" / "blob").write_bytes(b"g" * 7000)
+    (jan / "__pycache__" / "m.pyc").write_bytes(b"p" * 500)
+    (jan / "README.md").write_bytes(b"r" * 100)
+    before = tree_hash(jan)
+    r = run([bins["tokjanitor"], str(jan), "--top", "5"])
+    check("janitor-exit", r.returncode == 0, r.stderr)
+    check("janitor-read-only", tree_hash(jan) == before)
+    check("janitor-special", "target=48.8 KiB(1)" in r.stdout
+          and "node_modules=19.5 KiB(1)" in r.stdout
+          and ".git=6.8 KiB(1)" in r.stdout
+          and "cache=500 B(1)" in r.stdout, r.stdout)
+    check("janitor-top-dirs", "target" in r.stdout.split("top dirs:")[1]
+          and "node_modules" in r.stdout.split("top dirs:")[1], r.stdout)
+    check("janitor-top-files", "target/debug/app" in r.stdout, r.stdout)
+    check("janitor-extensions", "(none)=" in r.stdout and ".rs=" in r.stdout,
+          r.stdout)
+    r = run([bins["tokjanitor"], str(jan), "--top", "3", "--json"])
+    try:
+        rep = _json.loads(r.stdout)
+    except Exception:
+        rep = {}
+    check("janitor-json", rep.get("files") == 7
+          and rep.get("special", {}).get("target", {}).get("bytes") == 50000
+          and rep.get("special", {}).get(".git", {}).get("bytes") == 7000
+          and rep["top_files"][0]["bytes"] == 50000
+          and rep["total_bytes"] == 3000 + 1000 + 50000 + 20000 + 7000 + 500 + 100,
+          r.stdout[:400])
+    r = run([bins["tokjanitor"], str(td / "nope")])
+    check("janitor-missing-exit1", r.returncode == 1)
+    r = run([bins["tokjanitor"], "--version"])
+    check("janitor-version", r.stdout.strip() == "tokjanitor 0.2.0", r.stdout)
+    r = run([bins["tokjanitor"], str(jan), "--budget", "200"])
+    check("janitor-budget", r.returncode == 0 and len(r.stdout) < 1200,
+          f"len={len(r.stdout)}")
 
 print(f"\n{checks - len(fails)}/{checks} checks passed")
 sys.exit(1 if fails else 0)
