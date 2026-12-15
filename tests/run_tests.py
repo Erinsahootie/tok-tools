@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Integration tests for the eight Tok AI tools.
+"""Integration tests for the ten Tok AI tools.
 
-Builds all eight with tokc.py into a temp dir, creates synthetic
+Builds all ten with tokc.py into a temp dir, creates synthetic
 fixtures, and asserts behaviour. Exit 0 iff all checks pass.
 """
 import os, subprocess, sys, tempfile, pathlib
@@ -28,7 +28,8 @@ with tempfile.TemporaryDirectory() as td:
     bins = {}
     for t, out in [("pack", "tokpack"), ("index", "tokindex"), ("digest", "tokdigest"),
          ("patch", "tokpatch"), ("proof", "tokproof"), ("brief", "tokbrief"),
-         ("diag", "tokdiag"), ("janitor", "tokjanitor")]:
+         ("diag", "tokdiag"), ("janitor", "tokjanitor"),
+         ("loop", "tokloop"), ("web", "tokweb")]:
         r = run([sys.executable, str(TOK / "tokc.py"), str(ROOT / f"{t}.tok"),
                  "--target", "x86_64", "--elf", "-o", str(td / f"{out}.elf")])
         check(f"build-{out}", r.returncode == 0, r.stderr[-300:])
@@ -349,6 +350,96 @@ with tempfile.TemporaryDirectory() as td:
     r = run([bins["tokjanitor"], str(jan), "--budget", "200"])
     check("janitor-budget", r.returncode == 0 and len(r.stdout) < 1200,
           f"len={len(r.stdout)}")
+
+    # --- tokloop ---
+    state = td / "loop.tokloop"
+    for i in (1, 2):
+        r = run([bins["tokloop"], "record", "--state", str(state),
+                 "--cmd", "cargo test",
+                 "--error", f"E0308 mismatched types src/main.rs:{40+i}",
+                 "--note", f"try {i}"])
+        check(f"loop-record-{i}", r.returncode == 0
+              and f"attempts: {i}/3" in r.stdout, r.stdout)
+    r = run([bins["tokloop"], "record", "--state", str(state),
+             "--cmd", "cargo test",
+             "--error", "E0308 mismatched types src/main.rs:99",
+             "--note", "try 3"])
+    check("loop-stop-exit3", r.returncode == 3
+          and r.stdout.startswith("STOP") and "tried: try 1" in r.stdout
+          and "tried: try 3" in r.stdout, r.stdout)
+    r = run([bins["tokloop"], "check", "--state", str(state),
+             "--cmd", "cargo test", "--error",
+             "e0308 mismatched types src/main.rs:7", "--json"])
+    try:
+        rep = _json.loads(r.stdout)
+    except Exception:
+        rep = {}
+    check("loop-check-json-stop", r.returncode == 3
+          and rep.get("stop") is True and rep.get("attempts") == 3
+          and rep.get("notes") == ["try 1", "try 2", "try 3"], r.stdout)
+    r = run([bins["tokloop"], "check", "--state", str(state),
+             "--cmd", "cargo test", "--error", "different failure"])
+    check("loop-check-new-ok", r.returncode == 0
+          and "attempts: 0/3" in r.stdout, r.stdout)
+    r = run([bins["tokloop"], "status", "--state", str(state)])
+    check("loop-status", "attempts=3 STOP" in r.stdout, r.stdout)
+    r = run([bins["tokloop"], "reset", "--state", str(state),
+             "--cmd", "cargo test"])
+    check("loop-reset-cmd", r.returncode == 0
+          and "removed 1" in r.stdout, r.stdout)
+    r = run([bins["tokloop"], "--version"])
+    check("loop-version", r.stdout.strip() == "tokloop 0.2.0", r.stdout)
+
+    # --- tokweb ---
+    html = ("<html><head><title>T</title><style>.x{color:red}</style>"
+            "<script>var secret=1;</script></head><body>"
+            "<nav>menu junk</nav><main><h1>Hello &amp; welcome</h1>"
+            "<p>See <a href=\"https://example.com\">the docs</a>.</p>"
+            "<ul><li>one</li><li>two</li></ul>"
+            "<pre>code  line</pre></main>"
+            "<footer>foot junk</footer></body></html>")
+    r = run([bins["tokweb"]], inp=html)
+    check("web-markdown", r.returncode == 0
+          and "# Hello & welcome" in r.stdout
+          and "[the docs](https://example.com)" in r.stdout
+          and "- one" in r.stdout and "code  line" in r.stdout,
+          r.stdout)
+    check("web-strips-junk", "menu junk" not in r.stdout
+          and "secret" not in r.stdout and "foot junk" not in r.stdout
+          and "<h1>" not in r.stdout, r.stdout)
+    check("web-header", r.stdout.startswith("# tokweb:")
+          and "saved " in r.stdout.splitlines()[0], r.stdout[:120])
+    r = run([bins["tokweb"], "--json"], inp=html)
+    try:
+        rep = _json.loads(r.stdout)
+    except Exception:
+        rep = {}
+    check("web-json", rep.get("tokens_after", 999) < rep.get("tokens_before", 0)
+          and rep.get("saved_pct", 0) > 50
+          and "# Hello" in rep.get("markdown", ""), r.stdout[:300])
+    r = run([bins["tokweb"], "--version"])
+    check("web-version", r.stdout.strip() == "tokweb 0.2.0", r.stdout)
+
+    # --- tokproof budget guard ---
+    r = run([bins["tokproof"], "--json", "--root", str(repo),
+             "--budget-tokens", "3", "--", "echo",
+             "hello", "world", "many", "tokens", "here"])
+    try:
+        rep = _json.loads(r.stdout)
+    except Exception:
+        rep = {}
+    check("proof-budget-trip", r.returncode == 4
+          and rep.get("over_budget") is True
+          and rep.get("budget_tokens") == 3, r.stdout)
+    r = run([bins["tokproof"], "--json", "--root", str(repo),
+             "--budget-tokens", "100", "--max-seconds", "60",
+             "--", "echo", "ok"])
+    try:
+        rep = _json.loads(r.stdout)
+    except Exception:
+        rep = {}
+    check("proof-budget-ok", r.returncode == 0
+          and rep.get("over_budget") is False, r.stdout)
 
 print(f"\n{checks - len(fails)}/{checks} checks passed")
 sys.exit(1 if fails else 0)

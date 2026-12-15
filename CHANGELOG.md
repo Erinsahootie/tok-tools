@@ -7,6 +7,25 @@ changelog: tok-lang `CHANGELOG.md`.
 
 ## Unreleased
 
+- tokloop, ninth tool: attempt ledger / loop breaker. Failures
+  recorded by error signature (command + normalised error text,
+  digit runs/line numbers collapsed); STOP receipt + exit 3 at 3
+  same-signature attempts (attempts, streak, first/last, tried
+  notes), `check`/`status`/`reset`, `--json`, state in `./.tokloop`.
+  MCP tool #12 (tokweb #13). Stopping rule credited to the r/AI_Agents
+  token-cost thread (u/cliff-simpkins, u/Worth_Influence_7324,
+  u/jul-ai) in tokloop.md. MCP tool descriptions trimmed in the
+  same batch (measured in tokloop.md / commit notes).
+
+- tokweb, tenth tool: webpage HTML -> clean markdown (strips
+  script/style/nav/header/footer, keeps headings/links/lists/
+  code; token before/after header; synthetic article 94% saved).
+  MCP tool #13. Credit r/AI_Agents u/cactus12333 (tokweb.md).
+- tokproof budget guard: `--budget-tokens N` / `--max-seconds N`
+  spend ceiling in the receipt, exit 4 when tripped (post-hoc,
+  does not kill the command). Idea: u/jul-ai iteration/spend caps.
+- FOR-AI.md: context/state discipline, log hygiene, model
+  routing + prompt caching, spend caps (credits inline).
 - tokpack saved-pack cache (on by default, `--no-cache` /
   `--cache-dir`): keyed by query+options+content hash of
   candidate files; repeat on an unchanged tree returns the

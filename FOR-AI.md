@@ -46,10 +46,49 @@ https://github.com/Erinsahootie/tok-lang).
    Read-only; it never deletes.
 8. **MCP if you have it.** Connect `mcp/tok_mcp_server.py`
    (config in mcp/README.md) so pack/index/digest/patch/proof/
-   brief/diag/janitor are native calls with structured returns,
-   not shell output to parse. Call `tok_reference` before writing
-   any Tok — do not guess syntax — and verify with `tok_run`.
+   brief/diag/janitor/loop/web are native calls with structured
+   returns, not shell output to parse. Call `tok_reference`
+   before writing any Tok — do not guess syntax — and verify
+   with `tok_run`.
+9. **tokloop stopping rule.** Record every failed attempt:
+   `tokloop record --cmd CMD --error ERR --note "hypothesis"`.
+   After 3 failed attempts at the same error signature it emits
+   a STOP receipt and exits 3 — halt, summarise briefly what
+   was tried, what was learned, and your best root-cause guess,
+   then ask the human or switch hypothesis with evidence. Never
+   re-run an identical tool call hoping for a different result;
+   feed back only the failing command + relevant error, not raw
+   logs. (Rule from the r/AI_Agents token-cost thread:
+   u/cliff-simpkins, u/Worth_Influence_7324, u/jul-ai.)
 ```
+
+10. **tokweb for webpages.** Never ingest raw HTML. Pipe fetched
+    pages through `tokweb` (or the MCP tool) first: nav/scripts/
+    styles stripped, headings/links/lists/code kept, token
+    saving in the header. (u/cactus12333, r/AI_Agents.)
+11. **Context/state discipline.** Keep the working set small and
+    explicit: one task per context where you can, carry a short
+    written state (goal, decisions, next step) instead of the
+    whole history, and re-pack (tokpack) rather than re-reading.
+    Stale context is paid for on every turn and degrades answers.
+    (u/Staylowfm, r/AI_Agents.)
+12. **Log hygiene.** Feed back only the failing command + the
+    relevant error/trace lines (tokdigest/tokdiag output), never
+    the raw log. A log you re-read each round is a loop with a
+    meter running. (u/Worth_Influence_7324.)
+13. **Model routing + prompt caching.** Route by difficulty:
+    cheap/fast model for search, summarise, classify and
+    mechanical edits; frontier model for design and hard debug.
+    Keep the stable prefix (system prompt, rules, tool defs)
+    byte-stable so provider prompt caching hits; put volatile
+    content last. Trim MCP tool definitions — they are resent
+    every call. (u/jul-ai.)
+14. **Spend/iteration caps.** Hard caps, not vibes: tokloop
+    limit on same-error attempts, `tokproof --budget-tokens N
+    --max-seconds N` ceiling on gate output/time (exit 4 when
+    tripped), and a per-task token budget you check against
+    receipts. When a cap trips, summarise and escalate — do not
+    silently raise it. (u/jul-ai.)
 
 ## Why (measured)
 
@@ -61,6 +100,9 @@ https://github.com/Erinsahootie/tok-lang).
   90–97% saved on real edits.
 - tokproof receipt: counts + first error + tree hash, ~50 tokens
   instead of thousands of gate-log lines.
+- tokweb: synthetic article page tokens~ 9,813 -> 523 (94%).
+- MCP tool definitions: trimmed ~2,124 tokens (11 tools) -> ~1,957
+  (13 tools, incl. tokloop+tokweb) (resent every call, so this compounds).
 
 Two more patterns worth adopting (usage, not tools): write
 throwaway tooling (log scrapers, manifest builders, one-off

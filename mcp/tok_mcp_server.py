@@ -14,6 +14,8 @@ for the Tok language itself:
   tokbrief      generate an llms.txt / AGENTS.md repo brief in budget
   tokdiag       compiler/test log -> tiny structured JSON
   tokjanitor    read-only disk/cache survey, tiny structured report
+  tokloop       attempt ledger / loop breaker (STOP at 3 repeats)
+  tokweb        webpage HTML -> clean markdown
   tok_compile   Tok source -> RISC-V or x86-64 assembly
   tok_run       compile + run Tok source natively (x86-64)
   tok_reference slice of the Tok-for-AI book, on demand
@@ -100,7 +102,7 @@ def check_root(path):
 def ensure_binaries():
     bins = {n: TOOLS_DIR / n for n in ("tokpack", "tokindex", "tokdigest",
                                        "tokpatch", "tokproof", "tokbrief",
-                                       "tokdiag", "tokjanitor")}
+                                       "tokdiag", "tokjanitor", "tokloop", "tokweb")}
     missing = [n for n, p in bins.items() if not (p.is_file() and os.access(p, os.X_OK))]
     if missing and not os.environ.get("TOK_MCP_NO_AUTOBUILD"):
         build = TOOLS_DIR / "build.sh"
@@ -261,6 +263,13 @@ def t_tokproof(a):
     if not root.is_dir():
         raise ToolError(f"root is not a directory: {root}")
     cmd = [str(bins["tokproof"]), "--json", "--root", str(root)]
+    for key, flag in (("budget_tokens", "--budget-tokens"),
+                      ("max_seconds", "--max-seconds")):
+        v = a.get(key)
+        if v is not None:
+            if not isinstance(v, int) or isinstance(v, bool) or v < 0:
+                raise ToolError(f"{key} must be a non-negative integer")
+            cmd += [flag, str(v)]
     for h in a.get("hash_paths") or []:
         if not isinstance(h, str):
             raise ToolError("hash_paths must be strings")
@@ -358,6 +367,79 @@ def t_tokjanitor(a):
         except (ValueError, TypeError):
             pass
     text = r.stdout + (r.stderr if r.stderr.strip() else "")
+    return result(text, structured, is_error=r.returncode != 0)
+
+
+def t_tokloop(a):
+    bins = ensure_binaries()
+    action = a.get("action", "record")
+    if action not in ("record", "check", "status", "reset"):
+        raise ToolError("action must be record, check, status or reset")
+    root = check_root(a.get("root") or a.get("dir") or ".")
+    if not root.is_dir():
+        raise ToolError(f"root is not a directory: {root}")
+    state = a.get("state")
+    state_path = check_root(state) if state else root / ".tokloop"
+    cmd = [str(bins["tokloop"]), action, "--state", str(state_path),
+           "--json"]
+    for key, flag in (("command", "--cmd"), ("error", "--error"),
+                      ("note", "--note")):
+        v = a.get(key)
+        if v is not None:
+            if not isinstance(v, str) or not v:
+                raise ToolError(f"{key} must be a non-empty string")
+            cmd += [flag, v]
+    if a.get("all"):
+        if action != "reset":
+            raise ToolError("all only applies to reset")
+        cmd.append("--all")
+    limit = a.get("limit")
+    if limit is not None:
+        if not isinstance(limit, int) or isinstance(limit, bool) \
+                or not 1 <= limit <= 100:
+            raise ToolError("limit must be an integer 1..100")
+        cmd += ["--limit", str(limit)]
+    r = run_cmd(cmd, timeout=60)
+    structured = {"exit_code": r.returncode, "stdout": r.stdout,
+                  "stderr": r.stderr}
+    try:
+        structured["receipt"] = json.loads(r.stdout)
+    except (ValueError, TypeError):
+        pass
+    # exit 3 = STOP receipt: load-bearing answer, flagged isError
+    # so the client model halts instead of retrying.
+    text = r.stdout + (r.stderr if r.stderr.strip() else "")
+    return result(text, structured, is_error=r.returncode != 0)
+
+
+
+def t_tokweb(a):
+    bins = ensure_binaries()
+    html, path = a.get("html"), a.get("path")
+    if bool(html) == bool(path):
+        raise ToolError("give exactly one of html or path")
+    cmd = [str(bins["tokweb"]), "--json"]
+    if path:
+        p = check_root(path)
+        if not p.is_file():
+            raise ToolError(f"path is not a file: {p}")
+        r = run_cmd(cmd + [str(p)], timeout=60)
+    else:
+        if not isinstance(html, str):
+            raise ToolError("html must be a string")
+        if len(html) > 4 * MAX_SOURCE_CHARS:
+            raise ToolError("html too large")
+        r = run_cmd(cmd, inp=html, timeout=60)
+    structured = {"exit_code": r.returncode, "stdout": r.stdout,
+                  "stderr": r.stderr}
+    text = r.stdout
+    try:
+        rep = json.loads(r.stdout)
+        structured["report"] = {k: v for k, v in rep.items()
+                                if k != "markdown"}
+        text = rep.get("markdown", r.stdout)
+    except (ValueError, TypeError):
+        pass
     return result(text, structured, is_error=r.returncode != 0)
 
 
@@ -505,20 +587,7 @@ def req_source(a):
 TOOLS = [
     {
         "name": "tokpack",
-        "description": (
-            "Pack the highest-value slices of a codebase under a token "
-            "budget. Use INSTEAD of reading whole files when you need to "
-            "understand or fix something in a repo: give the directory, a "
-            "query of keywords from the task, and a budget (e.g. 4000). "
-            "Returns scored line windows with path:start-end provenance, "
-            "deterministically. Measured: a 747k-token repo packed to "
-            "3,987 tokens for a PMP query (~187x). Token estimate is "
-            "lexical, approximate vs vendor BPE — leave headroom. "
-            "Saved-pack cache is ON by default: keyed by query+options+"
-            "content hash of candidate files, so a repeat on an "
-            "unchanged tree returns the cached pack with a 'cache hit' "
-            "header and any relevant edit invalidates it. cache=false "
-            "bypasses; cache_dir overrides ~/.cache/tokpack."),
+        "description": ("Pack a repo's highest-value slices under a token budget instead of reading whole files. dir + query keywords + budget (e.g. 4000); returns scored windows with path:start-end provenance. Saved-pack cache on by default (content-hash keyed; cache=false bypasses)."),
         "inputSchema": {"type": "object", "properties": {
             "dir": {"type": "string", "description": "Repository/directory to pack"},
             "query": {"type": "string",
@@ -534,13 +603,7 @@ TOOLS = [
     },
     {
         "name": "tokindex",
-        "description": (
-            "Codebase symbol index: definitions, references, callers, and "
-            "blast radius (transitive callers) for a symbol, or repo stats. "
-            "Use before changing a function to see what breaks, instead of "
-            "grepping. Heuristic textual parsing (Tok/Rust/Python/C/JS/Go): "
-            "a map, not a compiler front-end — verify before surgery. "
-            "Exit 1 / isError means symbol not found."),
+        "description": ("Symbol index: def/refs/callers/blast (transitive callers)/stats. Use before changing a function instead of grepping. Heuristic parsing \u2014 verify before surgery. isError = symbol not found."),
         "inputSchema": {"type": "object", "properties": {
             "dir": {"type": "string", "description": "Repository/directory to index"},
             "command": {"type": "string",
@@ -554,12 +617,7 @@ TOOLS = [
     },
     {
         "name": "tokdigest",
-        "description": (
-            "Digest a long log: collapse repeated/near-duplicate lines "
-            "(numbers, hex, timestamps normalised), keep head/tail and "
-            "EVERY distinct error line with context. Use instead of reading "
-            "a raw boot/test/CI log into context. Invariant: no distinct "
-            "error line is ever dropped. Give text or a file path."),
+        "description": ("Digest a long log: collapse repeats (numbers/hex/timestamps normalised), keep head/tail and EVERY distinct error. Use instead of reading raw logs. Give text or path."),
         "inputSchema": {"type": "object", "properties": {
             "text": {"type": "string", "description": "Log text to digest"},
             "path": {"type": "string", "description": "Log file path"},
@@ -574,17 +632,7 @@ TOOLS = [
     },
     {
         "name": "tokpatch",
-        "description": (
-            "Apply a tiny anchored patch instead of rewriting whole files. "
-            "Format: '@file path' then '@find'/'@insert-after'/"
-            "'@insert-before'/'@delete' with exact anchor lines, "
-            "'@replace'/'@with' new lines, '@end'; '@create path' for new "
-            "files. All anchors are verified before anything is written: "
-            "missing/ambiguous anchor refuses the whole patch untouched "
-            "with a one-line reason. DEFAULT IS DRY-RUN (check only); set "
-            "apply=true to write. Report includes tokens saved vs "
-            "rewriting the files. Paths are relative to root; absolute "
-            "and .. paths are refused."),
+        "description": ("Anchored patch instead of rewriting files. Format: '@file path', '@find'/'@insert-after'/'@insert-before'/'@delete' exact anchors, '@replace'/'@with', '@end'; '@create path' for new files. All anchors verified first; drift refuses everything untouched. Dry-run unless apply=true. Paths relative to root."),
         "inputSchema": {"type": "object", "properties": {
             "patch": {"type": "string", "description": "Anchored patch text"},
             "root": {"type": "string",
@@ -596,15 +644,7 @@ TOOLS = [
     },
     {
         "name": "tokproof",
-        "description": (
-            "Run a build/test command and get a tiny proof receipt "
-            "instead of its full output: exit code, duration, parsed "
-            "passed/failed counts, first distinct error, and a hash of "
-            "the working tree tying the receipt to the code state. Cite "
-            "the receipt instead of asserting tests pass. Exit mirrors "
-            "the command; a failing command returns isError with the "
-            "receipt. WARNING: executes the command you give it — only "
-            "run commands you trust."),
+        "description": ("Run a build/test command, get a tiny receipt (exit, duration, pass/fail counts, first error, tree hash) instead of full output. Cite it, don't assert. WARNING: executes the command \u2014 trusted commands only."),
         "inputSchema": {"type": "object", "properties": {
             "command": {"type": "array", "items": {"type": "string"},
                         "description": "Command argv, e.g. [\"cargo\", \"test\"]"},
@@ -613,20 +653,17 @@ TOOLS = [
             "hash_paths": {"type": "array", "items": {"type": "string"},
                            "description": "Extra files/dirs to include in the hash"},
             "timeout_seconds": {"type": "number", "exclusiveMinimum": 0,
-                                "maximum": 600, "default": 120}},
+                                "maximum": 600, "default": 120},
+            "budget_tokens": {"type": "integer", "minimum": 0,
+                              "description": "Output-token ceiling; exit 4 if tripped"},
+            "max_seconds": {"type": "integer", "minimum": 0,
+                            "description": "Duration ceiling; exit 4 if tripped"}},
             "required": ["command"]},
         "handler": t_tokproof,
     },
     {
         "name": "tokbrief",
-        "description": (
-            "Generate an llms.txt or AGENTS.md brief for a repo inside a "
-            "token budget: build/test entry points detected from files, "
-            "top-level map, languages, key files, symbol sample. Use to "
-            "onboard another AI (or yourself next session) without "
-            "reading the repo. Default returns the brief as text and "
-            "writes nothing; write=true writes llms.txt/AGENTS.md and "
-            "refuses to overwrite an existing one without force=true."),
+        "description": ("llms.txt/AGENTS.md repo brief inside a token budget (entry points, map, languages, key files). Onboard without reading the repo. Returns text; write=true writes, refuses overwrite without force=true."),
         "inputSchema": {"type": "object", "properties": {
             "dir": {"type": "string", "description": "Repository/directory"},
             "budget": {"type": "integer", "minimum": 100, "default": 1200,
@@ -641,13 +678,7 @@ TOOLS = [
     },
     {
         "name": "tokdiag",
-        "description": (
-            "Turn a compiler/test log file into tiny structured JSON: "
-            "only the diagnostics (kind/file/line/msg), none of the log "
-            "around them. Recognises tokc errors, traps, test failures "
-            "and generic error lines; caps at 50 shown with a total "
-            "count. Use instead of reading a long failing log into "
-            "context."),
+        "description": ("Compiler/test log file -> tiny JSON diagnostics only (kind/file/line/msg, max 50 shown + total). Use instead of reading a failing log."),
         "inputSchema": {"type": "object", "properties": {
             "log": {"type": "string",
                     "description": "Path to the log file to diagnose"}},
@@ -656,15 +687,7 @@ TOOLS = [
     },
     {
         "name": "tokjanitor",
-        "description": (
-            "Read-only disk/cache survey ('context janitor'): per-root "
-            "totals, biggest dirs and files, .git/target/node_modules/"
-            "cache sizes, file counts and top extensions in one tiny "
-            "structured report. Use INSTEAD of du/find output when "
-            "cleaning up or asking where space went. Never deletes or "
-            "writes anything; symlinks not followed; sizes are file "
-            "bytes, not disk blocks. json=true returns structured "
-            "report fields."),
+        "description": ("Read-only disk/cache survey: totals, biggest dirs/files, .git/target/node_modules/cache sizes, top extensions. Use instead of du/find. Never deletes; symlinks not followed."),
         "inputSchema": {"type": "object", "properties": {
             "dirs": {"type": "array", "items": {"type": "string"},
                      "description": "Roots to survey (default ['.'])"},
@@ -679,13 +702,42 @@ TOOLS = [
         "handler": t_tokjanitor,
     },
     {
+        "name": "tokloop",
+        "description": "Attempt ledger / loop breaker. record each failed attempt (command+error+note hypothesis); signature normalises digits/line numbers. At limit (default 3) same-signature failures: STOP receipt + isError \u2014 halt, summarise tried/learned/root-cause, ask human or change hypothesis. check/status/reset too. State: root/.tokloop.",
+        "inputSchema": {"type": "object", "properties": {
+            "action": {"type": "string",
+                       "enum": ["record", "check", "status", "reset"],
+                       "default": "record"},
+            "command": {"type": "string",
+                        "description": "Failing command"},
+            "error": {"type": "string",
+                      "description": "Error text, relevant lines"},
+            "note": {"type": "string",
+                     "description": "Hypothesis tried"},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 100,
+                      "default": 3},
+            "root": {"type": "string",
+                     "description": "Project dir (state root/.tokloop)"},
+            "state": {"type": "string",
+                      "description": "State file override"},
+            "all": {"type": "boolean", "default": False,
+                    "description": "reset: clear whole ledger"}},
+            "required": []},
+        "handler": t_tokloop,
+    },
+    {
+        "name": "tokweb",
+        "description": "Webpage HTML -> clean markdown: strips script/style/nav/header/footer, keeps headings/links/lists/code, reports tokens before/after. Pipe fetched HTML here instead of reading raw markup. Not a browser (no JS). Give html or path.",
+        "inputSchema": {"type": "object", "properties": {
+            "html": {"type": "string", "description": "Raw HTML"},
+            "path": {"type": "string",
+                     "description": "HTML file path"}},
+            "required": []},
+        "handler": t_tokweb,
+    },
+    {
         "name": "tok_compile",
-        "description": (
-            "Compile Tok source to source-annotated assembly (RISC-V or "
-            "x86-64, optimised or naive --no-opt mapping). Tok is a small "
-            "token-efficient systems language designed for an AI author; "
-            "call tok_reference first if you do not know it. Compile "
-            "errors come back with line numbers."),
+        "description": ("Compile Tok source to source-annotated assembly (x86_64 or riscv). Call tok_reference first if you don't know Tok."),
         "inputSchema": {"type": "object", "properties": {
             "source": {"type": "string", "description": "Complete Tok program"},
             "target": {"type": "string", "enum": ["x86_64", "riscv"],
@@ -696,12 +748,7 @@ TOOLS = [
     },
     {
         "name": "tok_run",
-        "description": (
-            "Compile and RUN Tok source natively (x86-64 Linux), returning "
-            "stdout/stderr and exit code. Use to verify Tok code you wrote. "
-            "WARNING: executes arbitrary code (Tok has extern fn C "
-            "interop) in a temp dir with a timeout; not a sandbox, network "
-            "not blocked. Only run source you trust."),
+        "description": ("Compile and RUN Tok source natively; returns output + exit. WARNING: arbitrary code, temp dir + timeout, not a sandbox, network not blocked. Trusted source only."),
         "inputSchema": {"type": "object", "properties": {
             "source": {"type": "string", "description": "Complete Tok program"},
             "timeout_seconds": {"type": "number", "exclusiveMinimum": 0,
@@ -711,14 +758,7 @@ TOOLS = [
     },
     {
         "name": "tok_reference",
-        "description": (
-            "Learn Tok on demand: returns the matching slice of the "
-            "Tok-for-AI book (dense reference written for an AI reader: "
-            "grammar, types, effects, builtins, idioms, exact error "
-            "messages, first-try checklist). No topic = intro + section "
-            "list. Call this before writing Tok; the implemented subset "
-            "is smaller than the spec — the book's DO NOT EMIT list is "
-            "load-bearing."),
+        "description": ("Tok-for-AI book slice on demand (grammar, types, effects, builtins, mistakes). No topic = intro + sections. Call before writing Tok; DO NOT EMIT list is load-bearing."),
         "inputSchema": {"type": "object", "properties": {
             "topic": {"type": "string",
                       "description": "e.g. 'grammar', 'arena', 'builtins', 'mistakes'"}},
@@ -758,7 +798,9 @@ def handle(msg):
                 "whole repos, tokindex before changing a symbol, "
                 "tokdigest over raw logs, tokpatch (dry-run first) over "
                 "rewriting files, tokproof receipts over asserting tests "
-                "pass, tokbrief to onboard, tokjanitor instead of du. "
+                "pass, tokbrief to onboard, tokjanitor instead of du, "
+                "tokloop record after each failed attempt (STOP = halt "
+                "and summarise). "
                 "Call tok_reference before "
                 "writing Tok code; verify with tok_run."),
         })

@@ -4,7 +4,9 @@ AI tools written in Tok: tokpack (context packer, saved-pack
 cache), tokindex (codebase indexer), tokdigest (log digester),
 tokpatch (anchored patcher), tokproof (proof receipts), tokbrief
 (repo briefs), tokdiag (log -> JSON diagnostics), tokjanitor
-(read-only disk/cache survey), plus an MCP server exposing them
+(read-only disk/cache survey), tokloop (attempt ledger / loop
+breaker), tokweb (HTML -> markdown),
+plus an MCP server exposing them
 and the Tok compiler to other AIs. MIT. Copy-paste hard rules
 for other projects: FOR-AI.md.
 
@@ -29,6 +31,14 @@ for other projects: FOR-AI.md.
   `--write` only when asked, never clobber an existing brief.
 - Disk/cache questions: `./tokjanitor <dir...>` instead of
   du/find output. Read-only; it never deletes.
+- Debugging loops: `./tokloop record --cmd CMD --error ERR
+  --note "hypothesis"` after every failed attempt. Exit 3 / STOP
+  receipt at 3 same-signature failures means halt: summarise
+  tried/learned/root-cause guess, ask Erin or change hypothesis.
+  Never re-run an identical failing call hoping for a different
+  result; feed back only the failing command + relevant error.
+- Webpages: pipe fetched HTML through `./tokweb` before reading
+  it; never ingest raw HTML/nav/scripts into context.
 - If you have MCP, connect `mcp/tok_mcp_server.py` (config in
   mcp/README.md) and call the same tools natively, plus
   `tok_reference` before writing Tok, `tok_compile`/`tok_run`
@@ -40,17 +50,17 @@ for other projects: FOR-AI.md.
 Needs sibling `../tok-lang` (override `TOK_LANG=`), Python 3, clang.
 
 ```sh
-./build.sh                 # tokc.py compiles all eight .tok tools
+./build.sh                 # tokc.py compiles all ten .tok tools
 ./build.sh --selfhost      # self-hosted Tok compiler compiles them
 python3 tests/run_tests.py       # tool integration checks
 python3 mcp/tests/test_mcp.py    # MCP protocol + tool checks
-for t in tokpack tokindex tokdigest tokpatch tokproof tokbrief tokdiag tokjanitor; do ./$t --selftest; done
+for t in tokpack tokindex tokdigest tokpatch tokproof tokbrief tokdiag tokjanitor tokloop tokweb; do ./$t --selftest; done
 ```
 
 ## Changing the tools
 
 Sources are `pack.tok`, `index.tok`, `digest.tok`, `patch.tok`,
-`proof.tok`, `brief.tok`, `diag.tok`, `janitor.tok`. The tools predate Tok modules (`use`), so the shared core
+`proof.tok`, `brief.tok`, `diag.tok`, `janitor.tok`, `loop.tok`, `web.tok`. The tools predate Tok modules (`use`), so the shared core
 (directory walking via `extern fn` libc, string helpers, sorting)
 is duplicated in pack/index/proof/brief —
 keep copies in sync. Read `../tok-lang/book/Tok-for-AI.md`

@@ -105,7 +105,7 @@ with tempfile.TemporaryDirectory() as td:
     names = [t["name"] for t in r["result"]["tools"]]
     check("tools-list", names == ["tokpack", "tokindex", "tokdigest",
                                   "tokpatch", "tokproof", "tokbrief",
-                                  "tokdiag", "tokjanitor",
+                                  "tokdiag", "tokjanitor", "tokloop", "tokweb",
                                   "tok_compile", "tok_run", "tok_reference"],
           str(names))
     check("tools-have-schemas",
@@ -249,6 +249,48 @@ with tempfile.TemporaryDirectory() as td:
           and rep.get("files", 0) > 0 and "special" in rep, text[:300])
     res, text = c.text("tokjanitor", {"dirs": ["/nonexistent-xyz"]})
     check("tokjanitor-bad-dir-iserror", res["isError"])
+
+    # tokloop record -> STOP at limit -> reset
+    for i in (1, 2, 3):
+        res, text = c.text("tokloop", {
+            "action": "record", "root": str(repo),
+            "command": "cargo test",
+            "error": f"E0308 mismatched types src/main.rs:{40+i}",
+            "note": f"try {i}"})
+        rep = res.get("structuredContent", {}).get("receipt", {})
+        if i < 3:
+            check(f"tokloop-record-{i}", not res["isError"]
+                  and rep.get("attempts") == i
+                  and rep.get("stop") is False, text[:300])
+        else:
+            check("tokloop-stop", res["isError"]
+                  and rep.get("attempts") == 3
+                  and rep.get("stop") is True
+                  and rep.get("notes") == ["try 1", "try 2", "try 3"],
+                  text[:300])
+    res, text = c.text("tokloop", {"action": "status",
+                                   "root": str(repo)})
+    rep = res.get("structuredContent", {}).get("receipt", {})
+    check("tokloop-status", not res["isError"]
+          and rep.get("count") == 1, text[:300])
+    res, text = c.text("tokloop", {"action": "reset", "all": True,
+                                   "root": str(repo)})
+    rep = res.get("structuredContent", {}).get("receipt", {})
+    check("tokloop-reset", not res["isError"]
+          and rep.get("removed") == 1, text[:300])
+
+    # tokweb html -> markdown
+    res, text = c.text("tokweb", {"html":
+        "<html><head><script>secret()</script></head><body>"
+        "<nav>junk</nav><h1>Hi &amp; bye</h1>"
+        "<p>See <a href=\"/x\">link</a></p></body></html>"})
+    rep = res.get("structuredContent", {}).get("report", {})
+    check("tokweb-markdown", not res["isError"]
+          and "# Hi & bye" in text and "[link](/x)" in text
+          and "secret" not in text and "junk" not in text, text[:300])
+    check("tokweb-report", rep.get("saved_pct", 0) > 0
+          and rep.get("tokens_after", 999) < rep.get("tokens_before", 0),
+          str(rep))
 
     # tok_compile both targets + error
     src = 'fn main() !io {\n  print("hello from tok\\n")\n}\n'

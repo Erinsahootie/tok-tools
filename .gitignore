@@ -10,3 +10,7 @@ tokdiag
 *.o
 __pycache__/
 tokjanitor
+tokloop
+tokweb
+.tokloop
+tokweb

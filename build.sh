@@ -1,13 +1,14 @@
 #!/bin/sh
 # Build the Tok AI tools (written in Tok): tokpack, tokindex,
-# tokdigest, tokpatch, tokproof, tokbrief, tokdiag.
+# tokdigest, tokpatch, tokproof, tokbrief, tokdiag, tokjanitor,
+# tokloop, tokweb.
 # Default: Python compiler. --selfhost: build the self-hosted Tok
 # compiler first, then compile the tools with it (assembly-only,
 # so clang does assemble+link; libc is linked for extern fn).
 set -eu
 cd "$(dirname "$0")"
 ROOT=${TOK_LANG:-../tok-lang}
-TOOLS="pack:tokpack index:tokindex digest:tokdigest patch:tokpatch proof:tokproof brief:tokbrief diag:tokdiag janitor:tokjanitor"
+TOOLS="pack:tokpack index:tokindex digest:tokdigest patch:tokpatch proof:tokproof brief:tokbrief diag:tokdiag janitor:tokjanitor loop:tokloop web:tokweb"
 if [ "${1:-}" = "--selfhost" ]; then
     echo "stage 0: tokc.py compiles tokc.tok"
     python3 "$ROOT/tokc.py" "$ROOT/tokc.tok" --target x86_64 \
@@ -22,7 +23,13 @@ if [ "${1:-}" = "--selfhost" ]; then
         echo "self-hosted compiler compiles $t.tok"
         /tmp/tokc-stage1.elf "$t.tok" --target x86_64 -o "/tmp/tok-$t.s"
         clang -c "/tmp/tok-$t.s" -o "/tmp/tok-$t.o"
-        clang "/tmp/tok-$t.o" -o "$out"
+        # no extern fn -> _start, static, link with ld alone;
+        # extern tools get main and need libc (tokdiag has none)
+        if grep -q '^_start:' "/tmp/tok-$t.s"; then
+            ld "/tmp/tok-$t.o" -o "$out"
+        else
+            clang "/tmp/tok-$t.o" -o "$out"
+        fi
     done
 else
     for pair in $TOOLS; do
@@ -31,4 +38,4 @@ else
         cp "/tmp/$out.elf" "$out"
     done
 fi
-echo "built ./tokpack ./tokindex ./tokdigest ./tokpatch ./tokproof ./tokbrief ./tokdiag ./tokjanitor"
+echo "built ./tokpack ./tokindex ./tokdigest ./tokpatch ./tokproof ./tokbrief ./tokdiag ./tokjanitor ./tokloop ./tokweb"

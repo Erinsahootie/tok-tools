@@ -1,0 +1,510 @@
+// tokweb — webpage HTML -> clean markdown for AI readers, in Tok.
+// Agents fetch pages and then pay tokens for nav, scripts, styles
+// and markup soup. tokweb strips script/style/head/nav/header/
+// footer/aside/form/svg/iframe, keeps headings, paragraphs, links,
+// lists, code and quotes as markdown, decodes entities, collapses
+// whitespace, and reports token estimate before/after in a header.
+// Idea: r/AI_Agents token-cost thread (u/cactus12333 / Web Speed
+// webpage->markdown); measured honestly on fixtures, see tokweb.md.
+// Usage: tokweb [FILE] [--no-header] [--json]   (stdin if no FILE)
+//        tokweb --version | --selftest
+// Limits: not a browser. No JS, no layout, tables flatten to
+// pipe-joined rows, malformed HTML gets best-effort recovery.
+extern fn read(fd:i32, ptr:i64, n:i64) -> i64 !io
+
+g_out := alloc(u8, 16777216)
+g_out_len := 0
+g_skip := 0
+g_skip_tag := alloc(u8, 32)
+g_skip_tag_len := 0
+g_pre := 0
+g_code := 0
+g_link_href := alloc(u8, 4096)
+g_link_len := 0
+g_link_mark := -1
+g_pending_space := false
+g_at_line_start := true
+g_json := false
+g_header := true
+
+fn eq(a:[]u8, b:[]u8) -> bool {
+  if len(a) != len(b) { ret false }
+  for i in 0..len(a) { if a[i] != b[i] { ret false } }
+  ret true
+}
+fn lower(c:u8) -> u8 {
+  if c >= 'A' && c <= 'Z' { ret c + 32 }
+  ret c
+}
+fn is_alpha(c:u8) -> bool {
+  ret (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+fn is_alnum(c:u8) -> bool {
+  ret is_alpha(c) || (c >= '0' && c <= '9') || c == '_'
+}
+fn out_c(c:u8) {
+  if g_out_len < len(g_out) { g_out[g_out_len] = c; g_out_len += 1 }
+}
+fn out_s(s:[]u8) { for c in s { out_c(c) } }
+fn newline() {
+  // at most one blank line
+  if g_out_len == 0 { ret; }
+  if g_out[g_out_len - 1] != 10 { out_c(10) }
+  g_at_line_start = true
+  g_pending_space = false
+}
+fn blank_line() {
+  if g_out_len == 0 { ret; }
+  newline()
+  if g_out_len >= 2 && g_out[g_out_len - 2] != 10 { out_c(10) }
+  g_at_line_start = true
+}
+fn emit_text_c(c:u8) {
+  if g_pre > 0 {
+    out_c(c)
+    g_at_line_start = c == 10
+    ret;
+  }
+  if c == 32 || c == 9 || c == 10 || c == 13 {
+    if !g_at_line_start { g_pending_space = true }
+    ret;
+  }
+  if g_pending_space && !g_at_line_start { out_c(32) }
+  g_pending_space = false
+  out_c(c)
+  g_at_line_start = false
+}
+fn emit_text(s:[]u8) { for c in s { emit_text_c(c) } }
+fn emit_raw(s:[]u8) {
+  if g_pending_space && !g_at_line_start && g_pre == 0 { out_c(32) }
+  g_pending_space = false
+  out_s(s)
+  g_at_line_start = false
+}
+// entity at s[i]=='&'; returns bytes consumed, 0 if not an entity
+fn entity_one(s:[]u8, i:i64, name:[]u8, val:u8) -> i64 {
+  if i + 1 + len(name) > len(s) { ret 0 }
+  for j in 0..len(name) {
+    if lower(s[i + 1 + j]) != name[j] { ret 0 }
+  }
+  emit_text_c(val)
+  ret 1 + len(name)
+}
+fn entity(s:[]u8, i:i64) -> i64 {
+  used := entity_one(s, i, "amp;", 38)
+  if used > 0 { ret used }
+  used = entity_one(s, i, "lt;", 60)
+  if used > 0 { ret used }
+  used = entity_one(s, i, "gt;", 62)
+  if used > 0 { ret used }
+  used = entity_one(s, i, "quot;", 34)
+  if used > 0 { ret used }
+  used = entity_one(s, i, "apos;", 39)
+  if used > 0 { ret used }
+  used = entity_one(s, i, "nbsp;", 32)
+  if used > 0 { ret used }
+  used = entity_one(s, i, "#39;", 39)
+  if used > 0 { ret used }
+  // numeric &#NN; (ASCII range only, else space)
+  if i + 2 < len(s) && s[i + 1] == '#' {
+    n := 0
+    j := i + 2
+    digits := 0
+    for j < len(s) && s[j] >= '0' && s[j] <= '9' {
+      n = n * 10 + i64(s[j] - '0')
+      j += 1
+      digits += 1
+    }
+    if digits > 0 && j < len(s) && s[j] == ';' {
+      if n >= 32 && n < 127 { emit_text_c(u8(n)) } else { emit_text_c(32) }
+      ret j - i + 1
+    }
+  }
+  ret 0
+}
+fn is_skip_tag(t:[]u8) -> bool {
+  ret eq(t, "script") || eq(t, "style") || eq(t, "head") ||
+      eq(t, "nav") || eq(t, "header") || eq(t, "footer") ||
+      eq(t, "aside") || eq(t, "form") || eq(t, "svg") ||
+      eq(t, "iframe") || eq(t, "noscript") || eq(t, "button") ||
+      eq(t, "select") || eq(t, "textarea")
+}
+fn heading_level(t:[]u8) -> i64 {
+  if len(t) == 2 && t[0] == 'h' && t[1] >= '1' && t[1] <= '6' {
+    ret i64(t[1] - '0')
+  }
+  ret 0
+}
+// attribute value inside a tag body (between name and '>'), or ""
+fn attr(tag:[]u8, name:[]u8) -> []u8 {
+  i := 0
+  for i + len(name) < len(tag) {
+    hit := true
+    for j in 0..len(name) {
+      if lower(tag[i + j]) != name[j] { hit = false }
+    }
+    before_ok := i == 0 || tag[i - 1] == 32 || tag[i - 1] == 9 ||
+                 tag[i - 1] == 10
+    if hit && before_ok {
+      j := i + len(name)
+      for j < len(tag) && (tag[j] == 32 || tag[j] == 9) { j += 1 }
+      if j < len(tag) && tag[j] == '=' {
+        j += 1
+        for j < len(tag) && (tag[j] == 32 || tag[j] == 9) { j += 1 }
+        if j < len(tag) && (tag[j] == '"' || tag[j] == 39) {
+          q := tag[j]
+          start := j + 1
+          k := start
+          for k < len(tag) && tag[k] != q { k += 1 }
+          ret sub(tag, start, k)
+        }
+        start := j
+        k := j
+        for k < len(tag) && tag[k] != 32 && tag[k] != 9 { k += 1 }
+        ret sub(tag, start, k)
+      }
+    }
+    i += 1
+  }
+  ret ""
+}
+fn close_link() {
+  if g_link_mark < 0 { ret; }
+  href := sub(g_link_href, 0, g_link_len)
+  if len(href) == 0 || g_out_len == g_link_mark {
+    g_link_mark = -1
+    ret;
+  }
+  // insert '[' at mark, append "](href)"
+  for i in 0..g_out_len - g_link_mark {
+    idx := g_out_len - i
+    if idx < len(g_out) { g_out[idx] = g_out[idx - 1] }
+  }
+  g_out[g_link_mark] = '['
+  g_out_len += 1
+  out_s("](")
+  out_s(href)
+  out_c(')')
+  g_link_mark = -1
+  g_at_line_start = false
+}
+fn handle_tag(raw:[]u8) {
+  // raw = inside of <...>, may start with / or !
+  if len(raw) == 0 { ret; }
+  if raw[0] == '!' || raw[0] == '?' { ret; }
+  closing := false
+  pos := 0
+  if raw[0] == '/' { closing = true; pos = 1 }
+  start := pos
+  for pos < len(raw) && (is_alnum(raw[pos]) || raw[pos] == '-') {
+    pos += 1
+  }
+  name_buf := alloc(u8, pos - start + 1)
+  for i in start..pos { name_buf[i - start] = lower(raw[i]) }
+  t := sub(name_buf, 0, pos - start)
+  if g_skip > 0 {
+    if eq(t, sub(g_skip_tag, 0, g_skip_tag_len)) {
+      if closing { g_skip -= 1 } else { g_skip += 1 }
+    }
+    ret;
+  }
+  if is_skip_tag(t) {
+    if !closing {
+      g_skip = 1
+      g_skip_tag_len = len(t)
+      for i in 0..len(t) { g_skip_tag[i] = t[i] }
+    }
+    ret;
+  }
+  hl := heading_level(t)
+  if hl > 0 {
+    if closing { blank_line() } else {
+      blank_line()
+      for i in 0..hl { out_c('#') }
+      out_c(32)
+      g_at_line_start = false
+    }
+    ret;
+  }
+  if eq(t, "pre") {
+    if closing {
+      g_pre = 0
+      newline()
+      out_s("```")
+      blank_line()
+    } else {
+      blank_line()
+      out_s("```\n")
+      g_pre = 1
+      g_at_line_start = true
+    }
+    ret;
+  }
+  if eq(t, "code") && g_pre == 0 {
+    if closing {
+      if g_code > 0 { emit_raw("`"); g_code = 0 }
+    } else {
+      emit_raw("`")
+      g_code = 1
+    }
+    ret;
+  }
+  if eq(t, "a") {
+    if closing { close_link() } else {
+      href := attr(raw, "href")
+      n := len(href)
+      if n > 4095 { n = 4095 }
+      for i in 0..n { g_link_href[i] = href[i] }
+      g_link_len = n
+      if g_pending_space && !g_at_line_start { out_c(32) }
+      g_pending_space = false
+      g_link_mark = g_out_len
+    }
+    ret;
+  }
+  if eq(t, "img") && !closing {
+    alt := attr(raw, "alt")
+    if len(alt) > 0 {
+      emit_raw("[img: ")
+      emit_text(alt)
+      emit_raw("]")
+    }
+    ret;
+  }
+  if eq(t, "br") { newline(); ret; }
+  if eq(t, "hr") { blank_line(); out_s("---"); blank_line(); ret; }
+  if eq(t, "li") {
+    if closing { newline() } else {
+      newline()
+      out_s("- ")
+      g_at_line_start = false
+    }
+    ret;
+  }
+  if eq(t, "td") || eq(t, "th") {
+    if !closing && !g_at_line_start { emit_raw(" | ") }
+    ret;
+  }
+  if eq(t, "strong") || eq(t, "b") { emit_raw("**"); ret; }
+  if eq(t, "em") || eq(t, "i") { emit_raw("*"); ret; }
+  if eq(t, "blockquote") {
+    if closing { blank_line() } else {
+      blank_line()
+      out_s("> ")
+      g_at_line_start = false
+    }
+    ret;
+  }
+  if eq(t, "p") || eq(t, "div") || eq(t, "section") ||
+     eq(t, "article") || eq(t, "main") || eq(t, "tr") ||
+     eq(t, "ul") || eq(t, "ol") || eq(t, "table") ||
+     eq(t, "figure") || eq(t, "figcaption") || eq(t, "dl") ||
+     eq(t, "dt") || eq(t, "dd") {
+    if closing { blank_line() } else { newline() }
+    ret;
+  }
+}
+fn convert(s:[]u8) {
+  g_out_len = 0
+  g_skip = 0
+  g_pre = 0
+  g_code = 0
+  g_link_mark = -1
+  g_pending_space = false
+  g_at_line_start = true
+  i := 0
+  for i < len(s) {
+    c := s[i]
+    if c == '<' {
+      // comment?
+      if i + 3 < len(s) && s[i + 1] == '!' && s[i + 2] == '-' &&
+         s[i + 3] == '-' {
+        j := i + 4
+        for j + 2 < len(s) &&
+            !(s[j] == '-' && s[j + 1] == '-' && s[j + 2] == '>') {
+          j += 1
+        }
+        i = j + 3
+        if i > len(s) { i = len(s) }
+        continue
+      }
+      // find '>' respecting quotes
+      j := i + 1
+      q := u8(0)
+      for j < len(s) {
+        if q != 0 {
+          if s[j] == q { q = 0 }
+        } else if s[j] == '"' || s[j] == 39 {
+          q = s[j]
+        } else if s[j] == '>' {
+          break
+        }
+        j += 1
+      }
+      if j >= len(s) {
+        // stray '<' with no close: literal text
+        if g_skip == 0 { emit_text_c(c) }
+        i += 1
+        continue
+      }
+      handle_tag(sub(s, i + 1, j))
+      i = j + 1
+      continue
+    }
+    if g_skip > 0 { i += 1; continue }
+    if c == '&' {
+      used := entity(s, i)
+      if used > 0 { i += used; continue }
+    }
+    emit_text_c(c)
+    i += 1
+  }
+  close_link()
+  // trim trailing blank lines, end with single newline
+  for g_out_len > 0 &&
+      (g_out[g_out_len - 1] == 10 || g_out[g_out_len - 1] == 32) {
+    g_out_len -= 1
+  }
+  if g_out_len > 0 { out_c(10) }
+}
+fn token_est(s:[]u8) -> i64 {
+  n := 0
+  i := 0
+  for i < len(s) {
+    c := s[i]
+    if is_alnum(c) {
+      n += 1
+      for i < len(s) && is_alnum(s[i]) { i += 1 }
+    } else if c == 32 || c == 9 || c == 10 || c == 13 {
+      i += 1
+    } else {
+      n += 1
+      i += 1
+    }
+  }
+  ret n
+}
+fn json_str(s:[]u8) !io {
+  print("\"")
+  for c in s {
+    if c == '"' { print("\\\"") }
+    else if c == '\\' { print("\\\\") }
+    else if c == 10 { print("\\n") }
+    else if c == 9 { print("\\t") }
+    else if c == 13 { print("\\r") }
+    else if c < 32 { print(" ") }
+    else {
+      one := alloc(u8, 1)
+      one[0] = c
+      print(one)
+    }
+  }
+  print("\"")
+}
+fn usage() -> i64 !io {
+  eprint("usage: tokweb [FILE] [--no-header] [--json]  (stdin if no FILE)\n")
+  eprint("       tokweb --version | --selftest\n")
+  ret 2
+}
+fn contains(s:[]u8, needle:[]u8) -> bool {
+  if len(needle) > len(s) { ret false }
+  for i in 0..len(s) - len(needle) + 1 {
+    if eq(sub(s, i, i + len(needle)), needle) { ret true }
+  }
+  ret false
+}
+fn selftest() -> i64 !io {
+  fails := 0
+  html := "<html><head><title>T</title><style>x{}</style></head><body><nav>menu junk</nav><h1>Hello &amp; welcome</h1><p>See <a href=\"https://example.com\">the docs</a> now.</p><ul><li>one</li><li>two</li></ul><script>var secret=1;</script><pre>code  line\n  indented</pre></body></html>"
+  convert(html)
+  md := sub(g_out, 0, g_out_len)
+  if !contains(md, "# Hello & welcome") { fails += 1 }
+  if !contains(md, "[the docs](https://example.com)") { fails += 1 }
+  if !contains(md, "- one") { fails += 1 }
+  if !contains(md, "- two") { fails += 1 }
+  if !contains(md, "code  line") { fails += 1 }
+  if contains(md, "menu junk") { fails += 1 }
+  if contains(md, "secret") { fails += 1 }
+  if contains(md, "<h1>") { fails += 1 }
+  if token_est("hello world!") != 3 { fails += 1 }
+  if fails == 0 {
+    print("selftest: all passed\n")
+    ret 0
+  }
+  eprint("selftest: failures\n")
+  ret 1
+}
+fn main() -> i64 !io {
+  path := ""
+  have_path := false
+  i := 1
+  for i < nargs() {
+    a := arg(i)
+    if eq(a, "--version") { print("tokweb 0.2.0\n"); ret 0 }
+    else if eq(a, "--selftest") { ret selftest() }
+    else if eq(a, "--help") || eq(a, "-h") { ret usage() }
+    else if eq(a, "--json") { g_json = true }
+    else if eq(a, "--no-header") { g_header = false }
+    else if !have_path { path = a; have_path = true }
+    else { ret usage() }
+    i += 1
+  }
+  data := ""
+  if have_path {
+    r := tryreadfile(path)
+    match r {
+      Ok(text) => { data = text }
+      Err(code) => {
+        eprint("tokweb: cannot read file\n")
+        ret 1
+      }
+    }
+  } else {
+    buf := alloc(u8, 16777216)
+    n := 0
+    for true {
+      got := read(0, addr(buf) + n, len(buf) - n)
+      if got <= 0 { break }
+      n += got
+      if n >= len(buf) { break }
+    }
+    data = sub(buf, 0, n)
+  }
+  convert(data)
+  md := sub(g_out, 0, g_out_len)
+  before := token_est(data)
+  after := token_est(md)
+  saved := 0
+  if before > 0 { saved = (before - after) * 100 / before }
+  if g_json {
+    print("{\"tool\":\"tokweb\",\"source_bytes\":")
+    print(len(data))
+    print(",\"markdown_bytes\":")
+    print(len(md))
+    print(",\"tokens_before\":")
+    print(before)
+    print(",\"tokens_after\":")
+    print(after)
+    print(",\"saved_pct\":")
+    print(saved)
+    print(",\"markdown\":")
+    json_str(md)
+    print("}\n")
+    ret 0
+  }
+  if g_header {
+    print("# tokweb: ")
+    print(len(data))
+    print(" -> ")
+    print(len(md))
+    print(" bytes, tokens~ ")
+    print(before)
+    print(" -> ")
+    print(after)
+    print(" (saved ")
+    print(saved)
+    print("%)\n\n")
+  }
+  print(md)
+  ret 0
+}

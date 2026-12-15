@@ -18,6 +18,8 @@ Written with the Python standard library only: no SDK, no
 | `tokbrief` | llms.txt / AGENTS.md brief inside a token budget | Onboard the next AI without reading the repo |
 | `tokdiag` | Compiler/test log -> tiny structured JSON | Failures without the log around them |
 | `tokjanitor` | Read-only disk/cache survey, tiny structured report | Where space went, without pages of `du`; never deletes |
+| `tokloop` | Attempt ledger / loop breaker, STOP receipt at 3 repeats | Debugging loops halt and summarise instead of burning tokens |
+| `tokweb` | Webpage HTML -> clean markdown + token saving | Read the article, not the nav/scripts/markup |
 | `tok_compile` | Tok source → RISC-V or x86-64 assembly | See exactly what Tok code becomes |
 | `tok_run` | Compile + run Tok natively, timeout, exit code | Verify Tok code instead of asserting it works |
 | `tok_reference` | Slice of the Tok-for-AI book by topic | Learn Tok on demand; the DO NOT EMIT list is load-bearing |
@@ -29,7 +31,7 @@ Needs Python 3, `clang`, and sibling checkouts:
 ```sh
 git clone https://github.com/Erinsahootie/tok-lang
 git clone https://github.com/Erinsahootie/tok-tools
-cd tok-tools && ./build.sh        # builds all eight Tok tools
+cd tok-tools && ./build.sh        # builds all ten Tok tools
 python3 mcp/tests/test_mcp.py     # protocol/tool checks
 ```
 
@@ -84,7 +86,8 @@ pack). The copy-paste hard rules live in
 - Local stdio server: whoever launches it already has local access.
 - `tokpack` / `tokindex` / `tokdigest` / `tokbrief` / `tokdiag` /
   `tokjanitor` read files under the directories passed to them
-  (`tokjanitor` is strictly read-only). `tokpack` also writes its
+  (`tokjanitor` is strictly read-only). `tokloop` writes only its
+  ledger state file (`root/.tokloop` by default). `tokpack` also writes its
   saved-pack cache (`~/.cache/tokpack` by default, or
   `cache_dir`; `cache=false` writes nothing). Use
   `TOK_MCP_ROOTS`.

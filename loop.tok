@@ -1,0 +1,770 @@
+// tokloop — attempt ledger / loop breaker, written in Tok.
+// Recursive debugging loops are where agent token bills explode:
+// same error, same fix attempt, raw log re-read every round.
+// tokloop records failures keyed by error signature (hash of the
+// command + normalised error text: case, whitespace and digit runs
+// collapsed, so timestamps/line numbers do not mint new errors).
+// At the limit (default 3 same-signature failures) it emits a tiny
+// STOP receipt and exits 3, so the agent halts, summarises what it
+// tried / learned / guesses, and asks a human or changes hypothesis
+// instead of paying for round four. Idea: r/AI_Agents token-cost
+// thread (u/cliff-simpkins stopping rule, u/Worth_Influence_7324
+// loop control, u/jul-ai iteration caps). See tokloop.md.
+// Usage:
+//   tokloop record --cmd "cargo test" --error "E0308 ..." [--note "tried X"]
+//   tokloop check  --cmd "cargo test" --error "E0308 ..."
+//   tokloop status [--json]
+//   tokloop reset (--all | --cmd C | --error E)
+// Options: --limit N (default 3) --state FILE (default ./.tokloop,
+// or $TOKLOOP_STATE) --error-file FILE --json
+// Exit: 0 ok, 3 STOP (limit reached), 2 usage, 1 io error.
+extern fn getenv(name:i64) -> i64 !io
+extern fn mkdir(path:i64, mode:i32) -> i32 !io
+extern fn memcpy(dst:i64, src:i64, n:i64) -> i64
+extern fn time(t:i64) -> i64 !io
+
+g_pool := alloc(u8, 1048576)
+g_pool_used := 0
+g_sig_off := alloc(i64, 512)
+g_sig_len := alloc(i64, 512)
+g_count := alloc(i64, 512)
+g_first := alloc(i64, 512)
+g_last := alloc(i64, 512)
+g_cmd_off := alloc(i64, 512)
+g_cmd_len := alloc(i64, 512)
+g_err_off := alloc(i64, 512)
+g_err_len := alloc(i64, 512)
+g_note_off := alloc(i64, 512)
+g_note_len := alloc(i64, 512)
+g_n := 0
+g_last_sig := alloc(u8, 64)
+g_last_sig_len := 0
+g_streak := 0
+g_out := alloc(u8, 2097152)
+g_out_len := 0
+g_json := false
+g_limit := 3
+g_state := alloc(u8, 4096)
+g_state_len := 0
+
+fn eq(a:[]u8, b:[]u8) -> bool {
+  if len(a) != len(b) { ret false }
+  for i in 0..len(a) { if a[i] != b[i] { ret false } }
+  ret true
+}
+fn starts(s:[]u8, p:[]u8) -> bool {
+  if len(s) < len(p) { ret false }
+  for i in 0..len(p) { if s[i] != p[i] { ret false } }
+  ret true
+}
+fn pool_copy(a:[]u8) -> i64 {
+  if g_pool_used + len(a) > len(g_pool) { ret -1 }
+  off := g_pool_used
+  for i in 0..len(a) { g_pool[off + i] = a[i] }
+  g_pool_used += len(a)
+  ret off
+}
+fn field(off:i64, n:i64) -> []u8 { ret sub(g_pool, off, off + n) }
+fn parse_int(s:[]u8) -> i64 {
+  n := 0
+  neg := false
+  i := 0
+  if len(s) > 0 && s[0] == '-' { neg = true; i = 1 }
+  for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+    n = n * 10 + i64(s[i] - '0')
+    i += 1
+  }
+  if neg { ret 0 - n }
+  ret n
+}
+fn out_c(c:u8) {
+  if g_out_len < len(g_out) { g_out[g_out_len] = c; g_out_len += 1 }
+}
+fn out_s(s:[]u8) { for c in s { out_c(c) } }
+fn out_n(n:i64) {
+  if n < 0 { out_c('-'); n = 0 - n }
+  if n == 0 { out_c('0'); ret; }
+  buf := alloc(u8, 24)
+  k := 0
+  for n > 0 { buf[k] = u8(48 + n % 10); k += 1; n = n / 10 }
+  for k > 0 { k -= 1; out_c(buf[k]) }
+}
+fn out_esc(s:[]u8) {
+  for c in s {
+    if c == 9 { out_s("\\t") }
+    else if c == 10 { out_s("\\n") }
+    else if c == 13 { out_s("\\r") }
+    else if c == '\\' { out_s("\\\\") }
+    else { out_c(c) }
+  }
+}
+fn unesc(s:[]u8) -> []u8 {
+  buf := alloc(u8, len(s) + 1)
+  n := 0
+  i := 0
+  for i < len(s) {
+    if s[i] == '\\' && i + 1 < len(s) {
+      d := s[i + 1]
+      if d == 't' { buf[n] = 9 }
+      else if d == 'n' { buf[n] = 10 }
+      else if d == 'r' { buf[n] = 13 }
+      else { buf[n] = d }
+      n += 1
+      i += 2
+    } else {
+      buf[n] = s[i]
+      n += 1
+      i += 1
+    }
+  }
+  ret sub(buf, 0, n)
+}
+fn json_str(s:[]u8) !io {
+  print("\"")
+  for c in s {
+    if c == '"' { print("\\\"") }
+    else if c == '\\' { print("\\\\") }
+    else if c == 10 { print("\\n") }
+    else if c == 9 { print("\\t") }
+    else if c == 13 { print("\\r") }
+    else if c < 32 { print(" ") }
+    else {
+      one := alloc(u8, 1)
+      one[0] = c
+      print(one)
+    }
+  }
+  print("\"")
+}
+fn trunc(s:[]u8, max:i64) -> []u8 {
+  if len(s) <= max { ret s }
+  ret sub(s, 0, max)
+}
+// Normalise for signature: lowercase, digit runs -> #, whitespace
+// runs -> one space, trim. Timestamps, counts, line numbers and
+// addresses stop minting fresh signatures for the same failure.
+fn normalise(s:[]u8) -> []u8 {
+  cap := len(s)
+  if cap > 4096 { cap = 4096 }
+  buf := alloc(u8, cap + 1)
+  n := 0
+  prev_space := true
+  prev_digit := false
+  for i in 0..cap {
+    c := s[i]
+    if c >= 'A' && c <= 'Z' { c = c + 32 }
+    if c >= '0' && c <= '9' {
+      if !prev_digit && n < cap { buf[n] = '#'; n += 1 }
+      prev_digit = true
+      prev_space = false
+    } else if c == 32 || c == 9 || c == 10 || c == 13 {
+      if !prev_space && n < cap { buf[n] = 32; n += 1 }
+      prev_space = true
+      prev_digit = false
+    } else {
+      if n < cap { buf[n] = c; n += 1 }
+      prev_space = false
+      prev_digit = false
+    }
+  }
+  for n > 0 && buf[n - 1] == 32 { n -= 1 }
+  ret sub(buf, 0, n)
+}
+g_fnv := 0
+fn fnv_reset() { g_fnv = 0 - 3750763034362895579 }
+fn fnv_byte(c:u8) {
+  // FNV-1a 64: xor then multiply by prime 1099511628211 (wraps).
+  // xor via arithmetic: low byte only, since c is one byte.
+  low := g_fnv % 256
+  if low < 0 { low += 256 }
+  x := 0
+  bit := 1
+  a := low
+  b := i64(c)
+  for i in 0..8 {
+    if (a % 2) != (b % 2) { x += bit }
+    a = a / 2
+    b = b / 2
+    bit *= 2
+  }
+  g_fnv = g_fnv - low + x
+  g_fnv = g_fnv * 1099511628211
+}
+fn fnv_bytes(s:[]u8) { for c in s { fnv_byte(c) } }
+fn fnv_hex() -> []u8 {
+  buf := alloc(u8, 16)
+  v := g_fnv
+  for i in 0..8 {
+    q := v / 256
+    r := v % 256
+    if r < 0 { r += 256; q -= 1 }
+    hi := r / 16
+    lo := r % 16
+    buf[14 - i * 2] = u8(48 + hi)
+    if hi > 9 { buf[14 - i * 2] = u8(87 + hi) }
+    buf[15 - i * 2] = u8(48 + lo)
+    if lo > 9 { buf[15 - i * 2] = u8(87 + lo) }
+    v = q
+  }
+  ret buf
+}
+fn signature(cmd:[]u8, err:[]u8) -> []u8 {
+  fnv_reset()
+  fnv_bytes("tokloop-v1")
+  fnv_byte(0)
+  fnv_bytes(normalise(cmd))
+  fnv_byte(0)
+  fnv_bytes(normalise(err))
+  ret fnv_hex()
+}
+fn getenv_slice(name:[]u8) -> []u8 !io {
+  buf := alloc(u8, len(name) + 1)
+  for i in 0..len(name) { buf[i] = name[i] }
+  buf[len(name)] = 0
+  ptr := getenv(addr(buf))
+  if ptr == 0 { ret sub(buf, 0, 0) }
+  out := alloc(u8, 4096)
+  one := alloc(u8, 1)
+  n := 0
+  for n < 4095 {
+    memcpy(addr(one), ptr + n, 1)
+    if one[0] == 0 { break }
+    out[n] = one[0]
+    n += 1
+  }
+  ret sub(out, 0, n)
+}
+fn set_state(s:[]u8) {
+  n := len(s)
+  if n > 4095 { n = 4095 }
+  for i in 0..n { g_state[i] = s[i] }
+  g_state_len = n
+}
+fn state_path() -> []u8 { ret sub(g_state, 0, g_state_len) }
+fn mkdir_parents(path:[]u8) !io {
+  buf := alloc(u8, len(path) + 1)
+  for i in 0..len(path) { buf[i] = path[i] }
+  buf[len(path)] = 0
+  for i in 1..len(path) {
+    if buf[i] == '/' {
+      buf[i] = 0
+      mkdir(addr(buf), 511)
+      buf[i] = '/'
+    }
+  }
+}
+// staging globals: slices cost 2 registers each, x86_64 allows 6
+g_new_sig := ""
+g_new_count := 0
+g_new_first := 0
+g_new_last := 0
+g_new_cmd := ""
+g_new_err := ""
+g_new_notes := ""
+fn add_entry() -> i64 {
+  sig := g_new_sig
+  count := g_new_count
+  first := g_new_first
+  last := g_new_last
+  cmd := g_new_cmd
+  err := g_new_err
+  notes := g_new_notes
+  if g_n >= 512 { ret -1 }
+  i := g_n
+  g_sig_off[i] = pool_copy(sig); g_sig_len[i] = len(sig)
+  g_cmd_off[i] = pool_copy(cmd); g_cmd_len[i] = len(cmd)
+  g_err_off[i] = pool_copy(err); g_err_len[i] = len(err)
+  g_note_off[i] = pool_copy(notes); g_note_len[i] = len(notes)
+  if g_sig_off[i] < 0 || g_cmd_off[i] < 0 ||
+     g_err_off[i] < 0 || g_note_off[i] < 0 { ret -1 }
+  g_count[i] = count
+  g_first[i] = first
+  g_last[i] = last
+  g_n += 1
+  ret i
+}
+fn find_entry(sig:[]u8) -> i64 {
+  for i in 0..g_n {
+    if eq(field(g_sig_off[i], g_sig_len[i]), sig) { ret i }
+  }
+  ret -1
+}
+fn load_state() !io {
+  r := tryreadfile(state_path())
+  match r {
+    Ok(text) => {
+      start := 0
+      for i in 0..len(text) + 1 {
+        if i == len(text) || text[i] == 10 {
+          if i > start { parse_line(sub(text, start, i)) }
+          start = i + 1
+        }
+      }
+    }
+    Err(code) => { }
+  }
+}
+fn parse_line(line:[]u8) {
+  if starts(line, "#tokloop ") {
+    // #tokloop v1 last=<sig> streak=<n>
+    rest := sub(line, 9, len(line))
+    if starts(rest, "v1 last=") {
+      rest = sub(rest, 8, len(rest))
+      sp := 0
+      for sp < len(rest) && rest[sp] != 32 { sp += 1 }
+      sig := sub(rest, 0, sp)
+      n := len(sig)
+      if n > 63 { n = 63 }
+      for i in 0..n { g_last_sig[i] = sig[i] }
+      g_last_sig_len = n
+      tail := sub(rest, sp, len(rest))
+      if starts(tail, " streak=") {
+        g_streak = parse_int(sub(tail, 8, len(tail)))
+      }
+    }
+    ret;
+  }
+  // sig \t count \t first \t last \t cmd \t err \t notes
+  f_off := alloc(i64, 8)
+  f_len := alloc(i64, 8)
+  nf := 0
+  start := 0
+  for i in 0..len(line) + 1 {
+    if i == len(line) || line[i] == 9 {
+      if nf < 8 {
+        f_off[nf] = start
+        f_len[nf] = i - start
+        nf += 1
+      }
+      start = i + 1
+    }
+  }
+  if nf < 7 { ret; }
+  g_new_sig = sub(line, f_off[0], f_off[0] + f_len[0])
+  g_new_count = parse_int(sub(line, f_off[1], f_off[1] + f_len[1]))
+  g_new_first = parse_int(sub(line, f_off[2], f_off[2] + f_len[2]))
+  g_new_last = parse_int(sub(line, f_off[3], f_off[3] + f_len[3]))
+  g_new_cmd = unesc(sub(line, f_off[4], f_off[4] + f_len[4]))
+  g_new_err = unesc(sub(line, f_off[5], f_off[5] + f_len[5]))
+  g_new_notes = unesc(sub(line, f_off[6], f_off[6] + f_len[6]))
+  add_entry()
+}
+fn save_state() -> bool !io {
+  g_out_len = 0
+  out_s("#tokloop v1 last=")
+  out_s(sub(g_last_sig, 0, g_last_sig_len))
+  out_s(" streak=")
+  out_n(g_streak)
+  out_c(10)
+  for i in 0..g_n {
+    out_s(field(g_sig_off[i], g_sig_len[i])); out_c(9)
+    out_n(g_count[i]); out_c(9)
+    out_n(g_first[i]); out_c(9)
+    out_n(g_last[i]); out_c(9)
+    out_esc(field(g_cmd_off[i], g_cmd_len[i])); out_c(9)
+    out_esc(field(g_err_off[i], g_err_len[i])); out_c(9)
+    out_esc(field(g_note_off[i], g_note_len[i])); out_c(10)
+  }
+  mkdir_parents(state_path())
+  ret writefile(state_path(), sub(g_out, 0, g_out_len))
+}
+fn print_notes(notes:[]u8) !io {
+  if len(notes) == 0 { ret; }
+  start := 0
+  i := 0
+  for i <= len(notes) {
+    if i == len(notes) ||
+       (i + 3 < len(notes) && notes[i] == 32 && notes[i + 1] == ';' &&
+        notes[i + 2] == ';' && notes[i + 3] == 32) {
+      if i > start {
+        print("tried: ")
+        print(sub(notes, start, i))
+        print("\n")
+      }
+      start = i + 4
+      i += 4
+    } else {
+      i += 1
+    }
+  }
+}
+fn notes_json(notes:[]u8) !io {
+  print("[")
+  shown := 0
+  start := 0
+  i := 0
+  for i <= len(notes) {
+    if i == len(notes) ||
+       (i + 3 < len(notes) && notes[i] == 32 && notes[i + 1] == ';' &&
+        notes[i + 2] == ';' && notes[i + 3] == 32) {
+      if i > start {
+        if shown > 0 { print(",") }
+        shown += 1
+        json_str(sub(notes, start, i))
+      }
+      start = i + 4
+      i += 4
+    } else {
+      i += 1
+    }
+  }
+  print("]")
+}
+g_r_action := ""
+g_r_idx := 0
+g_r_sig := ""
+g_r_cmd := ""
+g_r_err := ""
+fn receipt() !io {
+  action := g_r_action
+  idx := g_r_idx
+  sig := g_r_sig
+  cmd := g_r_cmd
+  err := g_r_err
+  count := 0
+  first := 0
+  last := 0
+  notes := ""
+  if idx >= 0 {
+    count = g_count[idx]
+    first = g_first[idx]
+    last = g_last[idx]
+    notes = field(g_note_off[idx], g_note_len[idx])
+    cmd = field(g_cmd_off[idx], g_cmd_len[idx])
+    err = field(g_err_off[idx], g_err_len[idx])
+  }
+  stop := count >= g_limit
+  if g_json {
+    print("{\"tool\":\"tokloop\",\"action\":")
+    json_str(action)
+    print(",\"signature\":")
+    json_str(sig)
+    print(",\"attempts\":")
+    print(count)
+    print(",\"limit\":")
+    print(g_limit)
+    print(",\"streak\":")
+    print(g_streak)
+    print(",\"stop\":")
+    if stop { print("true") } else { print("false") }
+    print(",\"first\":")
+    print(first)
+    print(",\"last\":")
+    print(last)
+    print(",\"cmd\":")
+    json_str(cmd)
+    print(",\"error\":")
+    json_str(trunc(err, 300))
+    print(",\"notes\":")
+    notes_json(notes)
+    print(",\"state\":")
+    json_str(state_path())
+    print("}\n")
+    ret;
+  }
+  if stop {
+    print("STOP: loop limit reached — do not retry the same fix.\n")
+  } else {
+    print("tokloop ")
+    print(action)
+    print(": ok\n")
+  }
+  print("signature: ")
+  print(sig)
+  print("\nattempts: ")
+  print(count)
+  print("/")
+  print(g_limit)
+  print(" streak: ")
+  print(g_streak)
+  print("\nfirst: ")
+  print(first)
+  print(" last: ")
+  print(last)
+  print("\n")
+  if len(cmd) > 0 { print("cmd: "); print(trunc(cmd, 200)); print("\n") }
+  if len(err) > 0 { print("error: "); print(trunc(err, 300)); print("\n") }
+  print_notes(notes)
+  if stop {
+    print("next: summarise tried/learned/root-cause guess in <50 lines; ")
+    print("ask a human or change hypothesis. ")
+    print("Reset only on a genuinely new hypothesis: tokloop reset --all\n")
+  }
+}
+fn usage() -> i64 !io {
+  eprint("usage: tokloop record|check --error TEXT [--cmd CMD] [--note TEXT] [--limit N] [--state FILE] [--json]\n")
+  eprint("       tokloop status|reset [--all|--cmd CMD|--error TEXT] [--state FILE] [--json]\n")
+  eprint("       tokloop --version | --selftest\n")
+  ret 2
+}
+fn selftest() -> i64 !io {
+  fails := 0
+  if !eq(normalise("Error 42 at 10:30  LINE\t7"), "error # at #:# line #") {
+    fails += 1
+  }
+  a := signature("cargo test", "E0308 mismatched types at src/main.rs:42")
+  b := signature("cargo test", "e0308 mismatched types at src/main.rs:97")
+  if !eq(a, b) { fails += 1 }
+  c := signature("cargo build", "E0308 mismatched types at src/main.rs:42")
+  if eq(a, c) { fails += 1 }
+  if len(a) != 16 { fails += 1 }
+  if !eq(unesc("a\\tb\\nc\\\\d"), "a\tb\nc\\d") { fails += 1 }
+  if parse_int("-123") != 0 - 123 { fails += 1 }
+  if parse_int("42x") != 42 { fails += 1 }
+  if !eq(normalise("  spaced   out  "), "spaced out") { fails += 1 }
+  if fails == 0 {
+    print("selftest: all passed\n")
+    ret 0
+  }
+  eprint("selftest: failures\n")
+  ret 1
+}
+fn main() -> i64 !io {
+  if nargs() < 2 { ret usage() }
+  action := arg(1)
+  if eq(action, "--version") { print("tokloop 0.2.0\n"); ret 0 }
+  if eq(action, "--selftest") { ret selftest() }
+  if eq(action, "--help") || eq(action, "-h") { ret usage() }
+  if !eq(action, "record") && !eq(action, "check") &&
+     !eq(action, "status") && !eq(action, "reset") {
+    ret usage()
+  }
+  cmd := ""
+  err := ""
+  note := ""
+  have_err := false
+  all := false
+  env_state := getenv_slice("TOKLOOP_STATE")
+  if len(env_state) > 0 { set_state(env_state) } else { set_state(".tokloop") }
+  i := 2
+  for i < nargs() {
+    a := arg(i)
+    if eq(a, "--json") { g_json = true; i += 1 }
+    else if eq(a, "--all") { all = true; i += 1 }
+    else if eq(a, "--cmd") && i + 1 < nargs() { cmd = arg(i + 1); i += 2 }
+    else if eq(a, "--error") && i + 1 < nargs() {
+      err = arg(i + 1); have_err = true; i += 2
+    }
+    else if eq(a, "--note") && i + 1 < nargs() { note = arg(i + 1); i += 2 }
+    else if eq(a, "--state") && i + 1 < nargs() {
+      set_state(arg(i + 1)); i += 2
+    }
+    else if eq(a, "--limit") && i + 1 < nargs() {
+      g_limit = parse_int(arg(i + 1)); i += 2
+    }
+    else if eq(a, "--error-file") && i + 1 < nargs() {
+      r := tryreadfile(arg(i + 1))
+      match r {
+        Ok(text) => { err = trunc(text, 4096); have_err = true }
+        Err(code) => {
+          eprint("tokloop: cannot read error file\n")
+          ret 1
+        }
+      }
+      i += 2
+    }
+    else if !starts(a, "--") && !have_err {
+      err = a; have_err = true; i += 1
+    }
+    else { ret usage() }
+  }
+  if g_limit < 1 || g_limit > 100 {
+    eprint("tokloop: --limit must be 1..100\n")
+    ret 2
+  }
+  load_state()
+  if eq(action, "status") {
+    if g_json {
+      print("{\"tool\":\"tokloop\",\"action\":\"status\",\"state\":")
+      json_str(state_path())
+      print(",\"entries\":[")
+      shown := 0
+      used := alloc(i64, 512)
+      for k in 0..512 { used[k] = 0 }
+      for pass in 0..g_n {
+        best := -1
+        for j in 0..g_n {
+          if used[j] == 0 && (best < 0 || g_count[j] > g_count[best]) {
+            best = j
+          }
+        }
+        if best < 0 { break }
+        used[best] = 1
+        if shown >= 50 { break }
+        if shown > 0 { print(",") }
+        shown += 1
+        print("{\"signature\":")
+        json_str(field(g_sig_off[best], g_sig_len[best]))
+        print(",\"attempts\":")
+        print(g_count[best])
+        print(",\"first\":")
+        print(g_first[best])
+        print(",\"last\":")
+        print(g_last[best])
+        print(",\"cmd\":")
+        json_str(field(g_cmd_off[best], g_cmd_len[best]))
+        print(",\"error\":")
+        json_str(trunc(field(g_err_off[best], g_err_len[best]), 300))
+        print(",\"notes\":")
+        notes_json(field(g_note_off[best], g_note_len[best]))
+        print("}")
+      }
+      print("],\"count\":")
+      print(g_n)
+      print(",\"streak\":")
+      print(g_streak)
+      print("}\n")
+      ret 0
+    }
+    print("tokloop status: ")
+    print(g_n)
+    print(" signature(s), streak ")
+    print(g_streak)
+    print(", state ")
+    print(state_path())
+    print("\n")
+    used2 := alloc(i64, 512)
+    for k in 0..512 { used2[k] = 0 }
+    for pass in 0..g_n {
+      best := -1
+      for j in 0..g_n {
+        if used2[j] == 0 && (best < 0 || g_count[j] > g_count[best]) {
+          best = j
+        }
+      }
+      if best < 0 { break }
+      used2[best] = 1
+      if pass >= 50 { break }
+      print(field(g_sig_off[best], g_sig_len[best]))
+      print(" attempts=")
+      print(g_count[best])
+      if g_count[best] >= g_limit { print(" STOP") }
+      print(" cmd=")
+      print(trunc(field(g_cmd_off[best], g_cmd_len[best]), 80))
+      print(" error=")
+      print(trunc(field(g_err_off[best], g_err_len[best]), 120))
+      print("\n")
+    }
+    ret 0
+  }
+  if eq(action, "reset") {
+    removed := 0
+    if all {
+      removed = g_n
+      g_n = 0
+      g_streak = 0
+      g_last_sig_len = 0
+    } else if have_err || len(cmd) > 0 {
+      sig := signature(cmd, err)
+      keep := 0
+      for j in 0..g_n {
+        drop := false
+        if have_err && eq(field(g_sig_off[j], g_sig_len[j]), sig) {
+          drop = true
+        }
+        if !have_err && len(cmd) > 0 &&
+           eq(normalise(field(g_cmd_off[j], g_cmd_len[j])),
+              normalise(cmd)) {
+          drop = true
+        }
+        if drop {
+          removed += 1
+        } else {
+          if keep != j {
+            g_sig_off[keep] = g_sig_off[j]; g_sig_len[keep] = g_sig_len[j]
+            g_count[keep] = g_count[j]
+            g_first[keep] = g_first[j]; g_last[keep] = g_last[j]
+            g_cmd_off[keep] = g_cmd_off[j]; g_cmd_len[keep] = g_cmd_len[j]
+            g_err_off[keep] = g_err_off[j]; g_err_len[keep] = g_err_len[j]
+            g_note_off[keep] = g_note_off[j]
+            g_note_len[keep] = g_note_len[j]
+          }
+          keep += 1
+        }
+      }
+      g_n = keep
+      if removed > 0 { g_streak = 0; g_last_sig_len = 0 }
+    } else {
+      ret usage()
+    }
+    if !save_state() {
+      eprint("tokloop: cannot write state file\n")
+      ret 1
+    }
+    if g_json {
+      print("{\"tool\":\"tokloop\",\"action\":\"reset\",\"removed\":")
+      print(removed)
+      print(",\"remaining\":")
+      print(g_n)
+      print(",\"state\":")
+      json_str(state_path())
+      print("}\n")
+    } else {
+      print("tokloop reset: removed ")
+      print(removed)
+      print(", remaining ")
+      print(g_n)
+      print("\n")
+    }
+    ret 0
+  }
+  // record | check
+  if !have_err && len(cmd) == 0 {
+    eprint("tokloop: give --error TEXT (and usually --cmd CMD)\n")
+    ret 2
+  }
+  sig := signature(cmd, err)
+  idx := find_entry(sig)
+  if eq(action, "check") {
+    g_r_action = action; g_r_idx = idx; g_r_sig = sig
+    g_r_cmd = cmd; g_r_err = err; receipt()
+    if idx >= 0 && g_count[idx] >= g_limit { ret 3 }
+    ret 0
+  }
+  now := time(0)
+  if idx < 0 {
+    g_new_sig = sig; g_new_count = 0
+    g_new_first = now; g_new_last = now
+    g_new_cmd = trunc(cmd, 500); g_new_err = trunc(err, 1000)
+    g_new_notes = ""
+    idx = add_entry()
+    if idx < 0 {
+      eprint("tokloop: ledger full (512 signatures); reset first\n")
+      ret 1
+    }
+  }
+  g_count[idx] += 1
+  g_last[idx] = now
+  if len(note) > 0 {
+    old := field(g_note_off[idx], g_note_len[idx])
+    joined := alloc(u8, len(old) + len(note) + 8)
+    n := 0
+    for c in old { joined[n] = c; n += 1 }
+    if n > 0 {
+      joined[n] = 32; joined[n + 1] = ';'
+      joined[n + 2] = ';'; joined[n + 3] = 32
+      n += 4
+    }
+    capped := trunc(note, 200)
+    for c in capped { joined[n] = c; n += 1 }
+    if n <= 2000 {
+      off := pool_copy(sub(joined, 0, n))
+      if off >= 0 { g_note_off[idx] = off; g_note_len[idx] = n }
+    }
+  }
+  if eq(sub(g_last_sig, 0, g_last_sig_len), sig) {
+    g_streak += 1
+  } else {
+    g_streak = 1
+    for k in 0..len(sig) { g_last_sig[k] = sig[k] }
+    g_last_sig_len = len(sig)
+  }
+  if !save_state() {
+    eprint("tokloop: cannot write state file\n")
+    ret 1
+  }
+  g_r_action = action; g_r_idx = idx; g_r_sig = sig
+    g_r_cmd = cmd; g_r_err = err; receipt()
+  if g_count[idx] >= g_limit { ret 3 }
+  ret 0
+}

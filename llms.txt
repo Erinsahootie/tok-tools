@@ -1,6 +1,6 @@
 # tok-tools
 
-> Eight tools an AI reaches for daily, written in Tok (the
+> Ten tools an AI reaches for daily, written in Tok (the
 > token-efficient language designed for an AI author), plus an
 > MCP server that exposes them — and the Tok compiler — to any
 > MCP-capable AI. MIT licence. An AI's biggest cost is reading;
@@ -37,6 +37,19 @@
   totals, biggest dirs/files, .git/target/node_modules/cache
   sizes, top extensions. Never deletes.
   `./tokjanitor . --top 10` (or `--json`)
+- **tokloop** (`loop.tok`): attempt ledger / loop breaker.
+  Record each failed attempt by error signature (command +
+  normalised error); at 3 same-signature failures it emits a
+  STOP receipt (attempts, tried notes) and exits 3 — halt,
+  summarise, ask a human or change hypothesis instead of paying
+  for round four. `./tokloop record --cmd "cargo test" --error
+  "E0308 ..." --note "tried X"` / `check` / `status` / `reset`.
+  Credit: r/AI_Agents stopping rule (tokloop.md).
+- **tokweb** (`web.tok`): webpage HTML -> clean markdown.
+  Strips script/style/head/nav/header/footer, keeps headings,
+  links, lists, code, quotes; header reports tokens before/after
+  (synthetic article: 94% saved). `curl -s URL | ./tokweb`.
+  Not a browser, no JS. Credit: r/AI_Agents (tokweb.md).
 - **tokpack cache**: saved packs on by default, keyed by
   query+options+content hash; repeat on unchanged tree = cache
   hit header + cached pack; `--no-cache` / `--cache-dir DIR`.
@@ -44,9 +57,10 @@
 ## MCP server (for AIs)
 
 [mcp/tok_mcp_server.py](mcp/tok_mcp_server.py) — stdio JSON-RPC,
-Python stdlib only. Tools (11): `tokpack` (cache on by default), `tokindex`,
+Python stdlib only. Tools (13): `tokpack` (cache on by default), `tokindex`,
 `tokdigest`, `tokpatch` (dry-run unless apply=true), `tokproof`,
-`tokbrief`, `tokdiag`, `tokjanitor`, `tok_compile` (Tok →
+`tokbrief`, `tokdiag`, `tokjanitor`, `tokloop`, `tokweb`,
+`tok_compile` (Tok →
 RISC-V/x86-64 assembly), `tok_run` (compile + run natively;
 executes code, not a sandbox), `tok_reference` (Tok-for-AI book
 slices on demand — call it before writing Tok). Config snippets
@@ -70,6 +84,8 @@ python3 mcp/tests/test_mcp.py
   [tokpack.md](tokpack.md), [tokindex.md](tokindex.md),
   [tokdigest.md](tokdigest.md), [tokpatch.md](tokpatch.md),
   [tokproof.md](tokproof.md), [tokbrief.md](tokbrief.md),
-  [tokdiag.md](tokdiag.md), [tokjanitor.md](tokjanitor.md)
+  [tokdiag.md](tokdiag.md), [tokjanitor.md](tokjanitor.md),
+  [tokloop.md](tokloop.md),
+  [tokweb.md](tokweb.md)
 - Tok language: https://github.com/Erinsahootie/tok-lang
   (read book/Tok-for-AI.md before writing Tok)
