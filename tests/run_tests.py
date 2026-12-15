@@ -350,6 +350,21 @@ with tempfile.TemporaryDirectory() as td:
     r = run([bins["tokjanitor"], str(jan), "--budget", "200"])
     check("janitor-budget", r.returncode == 0 and len(r.stdout) < 1200,
           f"len={len(r.stdout)}")
+    # progress: >20k files prints to stderr, stdout stays clean;
+    # --quiet suppresses it
+    big = td / "janbig"
+    for d in range(21):
+        sub = big / f"d{d}"
+        sub.mkdir(parents=True)
+        for f in range(1000):
+            (sub / f"f{f}").touch()
+    r = run([bins["tokjanitor"], str(big), "--top", "1"])
+    check("janitor-progress", r.returncode == 0
+          and "tokjanitor: scanning..." in r.stderr
+          and "scanning" not in r.stdout, r.stderr[:200])
+    r = run([bins["tokjanitor"], str(big), "--top", "1", "--quiet"])
+    check("janitor-quiet", r.returncode == 0 and r.stderr == "",
+          r.stderr[:200])
 
     # --- tokloop ---
     state = td / "loop.tokloop"

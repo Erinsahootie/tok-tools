@@ -20,7 +20,11 @@ anything** — deciding what to remove stays with the human/AI.
 
 Options: `--top N` (1..100, default 10; top dirs and top files),
 `--budget N` (approx tokens; sets top ≈ budget/45, clamped
-3..50, unless `--top` is explicit), `--json`. Up to 32 roots;
+3..50, unless `--top` is explicit), `--json`, `--quiet`.
+Long scans print `tokjanitor: scanning... N files, M dirs` to
+stderr every 20,000 files so they never look hung (stdout
+report/JSON stays clean); `--quiet` suppresses that, and the
+MCP server passes it. Up to 32 roots;
 a root may be a single file. Exit 0 ok, 1 unreadable root,
 2 usage error.
 

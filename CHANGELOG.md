@@ -7,6 +7,12 @@ changelog: tok-lang `CHANGELOG.md`.
 
 ## Unreleased
 
+- tokjanitor progress: long scans print
+  `tokjanitor: scanning... N files, M dirs` to stderr every
+  20,000 files (stdout report/JSON unchanged), `--quiet`
+  suppresses it, MCP passes `--quiet`. From Erin's first
+  on-box run over the whole Workspace, which sat silent.
+
 - tokloop, ninth tool: attempt ledger / loop breaker. Failures
   recorded by error signature (command + normalised error text,
   digit runs/line numbers collapsed); STOP receipt + exit 3 at 3

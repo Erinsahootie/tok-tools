@@ -337,7 +337,7 @@ def t_tokjanitor(a):
     if (not isinstance(dirs, list) or not dirs or len(dirs) > 32
             or not all(isinstance(x, str) and x for x in dirs)):
         raise ToolError("dirs must be a non-empty array of up to 32 strings")
-    cmd = [str(bins["tokjanitor"])]
+    cmd = [str(bins["tokjanitor"]), "--quiet"]
     for d in dirs:
         p = check_root(d)
         if not p.exists():
