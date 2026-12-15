@@ -1,6 +1,9 @@
 tokpack
 tokindex
 tokdigest
+tokpatch
+tokproof
+tokbrief
 *.elf
 *.s
 *.o

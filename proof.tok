@@ -1,0 +1,1151 @@
+// ---- shared core (duplicated in each tool: Tok has no imports) ----
+// Directory walking reaches libc through extern fn. Pointers cross
+// as i64 + addr(): a []u8 parameter would cross as (ptr, len) and
+// shift every following C argument.
+extern fn opendir(path:i64) -> i64 !io
+extern fn readdir(d:i64) -> i64 !io
+extern fn closedir(d:i64) -> i32 !io
+extern fn lstat(path:i64, buf:i64) -> i32 !io
+extern fn memcpy(dst:i64, src:i64, n:i64) -> i64
+extern fn stat(path:i64, buf:i64) -> i32 !io
+extern fn fork() -> i32 !io
+extern fn execvp(file:i64, argv:i64) -> i32 !io
+extern fn pipe(fds:i64) -> i32 !io
+extern fn dup2(oldfd:i32, newfd:i32) -> i32 !io
+extern fn close(fd:i32) -> i32 !io
+extern fn read(fd:i32, ptr:i64, n:i64) -> i64 !io
+extern fn waitpid(pid:i32, status:i64, options:i32) -> i32 !io
+extern fn _exit(code:i32) !io
+extern fn clock_gettime(clk:i32, ts:i64) -> i32 !io
+extern fn fopen(path:i64, mode:i64) -> i64 !io
+extern fn fread(ptr:i64, size:i64, nmemb:i64, stream:i64) -> i64 !io
+extern fn fclose(stream:i64) -> i32 !io
+
+g_max_file := 2097152
+g_files_cap := 60000
+g_path_pool := alloc(u8, 4194304)
+g_path_used := 0
+g_f_off := alloc(i64, 60000)
+g_f_len := alloc(i64, 60000)
+g_f_size := alloc(i64, 60000)
+g_f_ord := alloc(i64, 60000)
+g_nfiles := 0
+g_skipped := 0
+g_ig_pool := alloc(u8, 262144)
+g_ig_used := 0
+g_ig_off := alloc(i64, 512)
+g_ig_len := alloc(i64, 512)
+g_nig := 0
+g_line_off := alloc(i64, 300000)
+g_line_len := alloc(i64, 300000)
+g_nlines := 0
+g_sort_tmp := alloc(i64, 262144)
+g_parse_ok := false
+g_walk_all := false
+g_walk_overflow := false
+
+fn lower(c:u8) -> u8 {
+  if c >= 'A' && c <= 'Z' { ret c + 32 }
+  ret c
+}
+fn is_alpha(c:u8) -> bool {
+  ret (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+fn is_digit(c:u8) -> bool { ret c >= '0' && c <= '9' }
+fn is_ident(c:u8) -> bool { ret is_alpha(c) || is_digit(c) }
+fn eq(a:[]u8, b:[]u8) -> bool {
+  if len(a) != len(b) { ret false }
+  for i in 0..len(a) { if a[i] != b[i] { ret false } }
+  ret true
+}
+fn eq_ci(a:[]u8, b:[]u8) -> bool {
+  if len(a) != len(b) { ret false }
+  for i in 0..len(a) { if lower(a[i]) != lower(b[i]) { ret false } }
+  ret true
+}
+fn starts_ci(a:[]u8, pre:[]u8) -> bool {
+  if len(a) < len(pre) { ret false }
+  ret eq_ci(sub(a, 0, len(pre)), pre)
+}
+fn ends_ci(a:[]u8, suf:[]u8) -> bool {
+  if len(a) < len(suf) { ret false }
+  ret eq_ci(sub(a, len(a) - len(suf), len(a)), suf)
+}
+fn contains_ci(a:[]u8, term:[]u8) -> bool { ret count_ci(a, term) > 0 }
+fn count_ci(a:[]u8, term:[]u8) -> i64 {
+  if len(term) == 0 || len(term) > len(a) { ret 0 }
+  n := 0
+  i := 0
+  for i + len(term) <= len(a) {
+    hit := true
+    for j in 0..len(term) {
+      if lower(a[i + j]) != lower(term[j]) { hit = false; break }
+    }
+    if hit { n += 1; i += len(term) } else { i += 1 }
+  }
+  ret n
+}
+fn trim_lo(a:[]u8) -> i64 {
+  i := 0
+  for i < len(a) && (a[i] == ' ' || a[i] == 9) { i += 1 }
+  ret i
+}
+fn parse_i64(a:[]u8) -> i64 {
+  g_parse_ok = false
+  if len(a) == 0 { ret 0 }
+  i := 0
+  neg := false
+  if a[0] == '-' { neg = true; i = 1 }
+  if i >= len(a) { ret 0 }
+  n := 0
+  for i < len(a) {
+    if !is_digit(a[i]) { ret 0 }
+    n = n * 10 + i64(a[i] - '0')
+    i += 1
+  }
+  g_parse_ok = true
+  if neg { ret 0 - n }
+  ret n
+}
+// Token estimate: one token per identifier/number run and one per
+// punctuation byte; whitespace free. Calibrated in README.
+fn token_est(a:[]u8) -> i64 {
+  n := 0
+  i := 0
+  for i < len(a) {
+    c := a[i]
+    if is_ident(c) {
+      n += 1
+      for i < len(a) && is_ident(a[i]) { i += 1 }
+    } else if c == ' ' || c == 9 || c == 10 || c == 13 {
+      i += 1
+    } else {
+      n += 1
+      i += 1
+    }
+  }
+  ret n
+}
+fn hash_str(a:[]u8, cap:i64) -> i64 {
+  h := 5381 % cap
+  for i in 0..len(a) { h = (h * 131 + i64(a[i])) % cap }
+  ret h
+}
+fn basename(a:[]u8) -> []u8 {
+  i := len(a) - 1
+  for i >= 0 {
+    if a[i] == '/' { ret sub(a, i + 1, len(a)) }
+    i -= 1
+  }
+  ret a
+}
+fn pool_copy(pool:[]u8, used:i64, a:[]u8) -> i64 {
+  if used + len(a) > len(pool) { ret -1 }
+  for i in 0..len(a) { pool[used + i] = a[i] }
+  ret used
+}
+fn file_path(logical:i64) -> []u8 {
+  p := g_f_ord[logical]
+  ret sub(g_path_pool, g_f_off[p], g_f_off[p] + g_f_len[p])
+}
+fn is_skip_dir(name:[]u8) -> bool {
+  if eq(name, ".git") || eq(name, ".hg") || eq(name, ".svn") { ret true }
+  if eq(name, "target") || eq(name, "build") || eq(name, "node_modules") { ret true }
+  if eq(name, "__pycache__") || eq(name, "dist") || eq(name, ".next") { ret true }
+  if eq(name, "vendor") || eq(name, "coverage") || eq(name, ".cache") { ret true }
+  ret false
+}
+fn is_text_file(path:[]u8) -> bool {
+  b := basename(path)
+  if eq(b, "README") || eq(b, "LICENSE") || eq(b, "Makefile") { ret true }
+  if eq(b, "Dockerfile") || eq(b, ".gitignore") || eq(b, "CHANGELOG") { ret true }
+  exts := ".tok .rs .py .c .h .cc .cpp .hpp .js .ts .tsx .jsx .java .go .rb .sh .md .txt .toml .json .yaml .yml .html .css .s .asm .zig .lua .pl .php .swift .kt .scala .hs .ml .ex .erl .clj .vim .el .lisp .r .jl .nim .cr .d .pas .f90 .cmake .mk .cfg .ini .env.example"
+  i := 0
+  for i < len(exts) {
+    j := i
+    for j < len(exts) && exts[j] != ' ' { j += 1 }
+    if ends_ci(b, sub(exts, i, j)) { ret true }
+    i = j + 1
+  }
+  ret false
+}
+fn glob_match(pat:[]u8, a:[]u8) -> bool {
+  // one '*' wildcard: prefix + suffix
+  star := -1
+  for i in 0..len(pat) { if pat[i] == '*' { star = i; break } }
+  if star < 0 { ret eq_ci(pat, a) }
+  pre := sub(pat, 0, star)
+  suf := sub(pat, star + 1, len(pat))
+  if len(a) < len(pre) + len(suf) { ret false }
+  ret starts_ci(a, pre) && ends_ci(a, suf)
+}
+// Pattern matches a whole path component (or leading dir), not a
+// substring: gitignore "tokpatch" must not hide "tokpatch.md".
+fn pat_in_path(path:[]u8, pat:[]u8) -> bool {
+  if len(pat) == 0 || len(pat) > len(path) { ret false }
+  i := 0
+  for i + len(pat) <= len(path) {
+    if eq(sub(path, i, i + len(pat)), pat) {
+      before_ok := i == 0 || path[i - 1] == '/'
+      after := i + len(pat)
+      after_ok := after == len(path) || path[after] == '/'
+      if before_ok && after_ok { ret true }
+    }
+    i += 1
+  }
+  ret false
+}
+fn ignored(path:[]u8) -> bool {
+  b := basename(path)
+  for i in 0..g_nig {
+    pat := sub(g_ig_pool, g_ig_off[i], g_ig_off[i] + g_ig_len[i])
+    if glob_match(pat, b) { ret true }
+    if glob_match(pat, path) { ret true }
+    if pat_in_path(path, pat) { ret true }
+  }
+  ret false
+}
+fn load_gitignore(root:[]u8) !io {
+  buf := alloc(u8, len(root) + 16)
+  for i in 0..len(root) { buf[i] = root[i] }
+  suf := "/.gitignore"
+  if len(root) > 0 && root[len(root) - 1] == '/' { suf = ".gitignore" }
+  for i in 0..len(suf) { buf[len(root) + i] = suf[i] }
+  data := readfile(sub(buf, 0, len(root) + len(suf)))
+  if len(data) == 0 { ret; }
+  i := 0
+  for i < len(data) {
+    j := i
+    for j < len(data) && data[j] != 10 { j += 1 }
+    lo := i
+    hi := j
+    for lo < hi && (data[lo] == ' ' || data[lo] == 9) { lo += 1 }
+    for hi > lo && (data[hi - 1] == ' ' || data[hi - 1] == 9 || data[hi - 1] == 13) { hi -= 1 }
+    if hi > lo && data[lo] != '#' && data[lo] != '!' && g_nig < 512 {
+      if data[hi - 1] == '/' { hi -= 1 }
+      if data[lo] == '/' { lo += 1 }
+      if hi > lo {
+        off := pool_copy(g_ig_pool, g_ig_used, sub(data, lo, hi))
+        if off >= 0 {
+          g_ig_off[g_nig] = off
+          g_ig_len[g_nig] = hi - lo
+          g_ig_used += hi - lo
+          g_nig += 1
+        }
+      }
+    }
+    i = j + 1
+  }
+}
+fn add_file(path:[]u8, size:i64) {
+  if g_nfiles >= g_files_cap { g_skipped += 1; g_walk_overflow = true; ret; }
+  off := pool_copy(g_path_pool, g_path_used, path)
+  if off < 0 { g_skipped += 1; g_walk_overflow = true; ret; }
+  g_f_off[g_nfiles] = off
+  g_f_len[g_nfiles] = len(path)
+  g_f_size[g_nfiles] = size
+  g_path_used += len(path)
+  g_nfiles += 1
+}
+fn stat_field(st:[]u8, off:i64, bytes:i64) -> i64 {
+  v := 0
+  mult := 1
+  for i in 0..bytes {
+    v += i64(st[off + i]) * mult
+    mult *= 256
+  }
+  ret v
+}
+// dir must point at NUL-terminated bytes (byte at len(dir) is 0).
+fn walk_dir(dir:[]u8, depth:i64) !io {
+  if depth > 40 { g_walk_overflow = true; ret; }
+  mark := arena_mark()
+  d := opendir(addr(dir))
+  if d == 0 { arena_reset(mark); ret; }
+  namebuf := alloc(u8, 512)
+  for true {
+    e := readdir(d)
+    if e == 0 { break }
+    // glibc dirent: d_type at 18, d_name at 19 (Linux x86-64)
+    memcpy(addr(namebuf), e + 18, 400)
+    dtype := i64(namebuf[0])
+    nl := 0
+    for nl < 255 && namebuf[1 + nl] != 0 { nl += 1 }
+    name := sub(namebuf, 1, 1 + nl)
+    if eq(name, ".") || eq(name, "..") { continue }
+    emark := arena_mark()
+    child := alloc(u8, len(dir) + nl + 2)
+    cn := 0
+    for i in 0..len(dir) { child[cn] = dir[i]; cn += 1 }
+    if cn > 0 && child[cn - 1] != '/' { child[cn] = '/'; cn += 1 }
+    for i in 0..nl { child[cn] = name[i]; cn += 1 }
+    child[cn] = 0
+    cpath := sub(child, 0, cn)
+    st := alloc(u8, 256)
+    if lstat(addr(cpath), addr(st)) != 0 {
+      g_skipped += 1
+      arena_reset(emark)
+      continue
+    }
+    mode := stat_field(st, 24, 4)
+    ftype := (mode % 65536) / 4096
+    size := stat_field(st, 48, 8)
+    if ftype == 4 {
+      if is_skip_dir(name) || ignored(cpath) {
+        g_skipped += 1
+      } else {
+        walk_dir(cpath, depth + 1)
+      }
+    } else if ftype == 8 {
+      if g_walk_all {
+        // hashing: every regular file, any size/type, unless ignored
+        if ignored(cpath) { g_skipped += 1 } else { add_file(cpath, size) }
+      } else if size > g_max_file || !is_text_file(cpath) || ignored(cpath) {
+        g_skipped += 1
+      } else {
+        add_file(cpath, size)
+      }
+    } else {
+      g_skipped += 1
+    }
+    arena_reset(emark)
+  }
+  closedir(d)
+  arena_reset(mark)
+}
+fn cmp_str(a:[]u8, b:[]u8) -> i64 {
+  n := len(a)
+  if len(b) < n { n = len(b) }
+  for i in 0..n {
+    if a[i] != b[i] {
+      if a[i] < b[i] { ret -1 }
+      ret 1
+    }
+  }
+  if len(a) < len(b) { ret -1 }
+  if len(a) > len(b) { ret 1 }
+  ret 0
+}
+// merge sort indices in ord[lo..hi) using cmp_idx (tool-defined)
+fn msort(ord:[]i64, lo:i64, hi:i64) {
+  if hi - lo < 2 { ret; }
+  mid := (lo + hi) / 2
+  msort(ord, lo, mid)
+  msort(ord, mid, hi)
+  i := lo
+  j := mid
+  k := lo
+  for i < mid && j < hi {
+    if cmp_idx(ord[i], ord[j]) <= 0 {
+      g_sort_tmp[k] = ord[i]; i += 1
+    } else {
+      g_sort_tmp[k] = ord[j]; j += 1
+    }
+    k += 1
+  }
+  for i < mid { g_sort_tmp[k] = ord[i]; i += 1; k += 1 }
+  for j < hi { g_sort_tmp[k] = ord[j]; j += 1; k += 1 }
+  for t in lo..hi { ord[t] = g_sort_tmp[t] }
+}
+g_sort_mode := 0
+fn sort_files() {
+  for i in 0..g_nfiles { g_f_ord[i] = i }
+  g_sort_mode = 0
+  msort(g_f_ord, 0, g_nfiles)
+}
+fn walk_root(root:[]u8) -> bool !io {
+  mark := arena_mark()
+  buf := alloc(u8, len(root) + 2)
+  for i in 0..len(root) { buf[i] = root[i] }
+  buf[len(root)] = 0
+  r := sub(buf, 0, len(root))
+  st := alloc(u8, 256)
+  if stat(addr(r), addr(st)) != 0 { arena_reset(mark); ret false }
+  load_gitignore(r)
+  mode := stat_field(st, 24, 4)
+  ftype := (mode % 65536) / 4096
+  if ftype == 8 {
+    if g_walk_all || is_text_file(r) { add_file(r, stat_field(st, 48, 8)) }
+  } else if ftype == 4 {
+    walk_dir(r, 0)
+  } else {
+    arena_reset(mark)
+    ret false
+  }
+  arena_reset(mark)
+  ret true
+}
+fn split_lines(data:[]u8) -> i64 {
+  g_nlines = 0
+  i := 0
+  for i < len(data) && g_nlines < 300000 {
+    j := i
+    for j < len(data) && data[j] != 10 { j += 1 }
+    hi := j
+    if hi > i && data[hi - 1] == 13 { hi -= 1 }
+    g_line_off[g_nlines] = i
+    g_line_len[g_nlines] = hi - i
+    g_nlines += 1
+    i = j + 1
+  }
+  ret g_nlines
+}
+fn line_at(data:[]u8, i:i64) -> []u8 {
+  ret sub(data, g_line_off[i], g_line_off[i] + g_line_len[i])
+}
+fn is_binary(data:[]u8) -> bool {
+  n := len(data)
+  if n > 8192 { n = 8192 }
+  for i in 0..n { if data[i] == 0 { ret true } }
+  ret false
+}
+fn print_n(n:i64) !io { print(n) }
+fn selftest_core() -> i64 !io {
+  fails := 0
+  if token_est("fn main() { ret 42 }") != 8 { fails += 1; eprint("FAIL token_est\n") }
+  if !contains_ci("Arena Exhausted", "arena") { fails += 1; eprint("FAIL contains_ci\n") }
+  if count_ci("tok tok TOK", "tok") != 3 { fails += 1; eprint("FAIL count_ci\n") }
+  if parse_i64("-123") != -123 || !g_parse_ok { fails += 1; eprint("FAIL parse_i64\n") }
+  if !glob_match("*.o", "x.o") || glob_match("*.o", "x.rs") { fails += 1; eprint("FAIL glob\n") }
+  if !is_text_file("a/b.rs") || is_text_file("a/b.png") { fails += 1; eprint("FAIL text ext\n") }
+  ret fails
+}
+// tokproof — build/test proof receipt for AI readers, written in Tok.
+// Runs a command (fork/execvp, no shell), captures merged output,
+// and prints a one-screen receipt: exit, duration, parsed pass/fail
+// counts, first real error, distinct error count, and an FNV-1a
+// hash of the source tree as it was before the command ran. The
+// receipt is the proof; the raw log never enters context.
+
+g_json := false
+g_root := "."
+g_have_root := false
+g_hash_idx := alloc(i64, 64)
+g_nhash := 0
+g_cmd_start := 0
+g_exit_code := 0
+g_duration_ms := 0
+g_out := alloc(u8, 16777216)
+g_out_len := 0
+g_out_total := 0
+g_out_lines := 0
+g_truncated := false
+g_io_buf := alloc(u8, 65536)
+g_fnv := 0
+g_hex_buf := alloc(u8, 16)
+g_hash_files := 0
+g_hash_bytes := 0
+g_now_sec := 0
+g_now_nsec := 0
+g_gen_passed := -1
+g_gen_failed := -1
+g_sum_passed := -1
+g_sum_failed := -1
+g_cnt_passed := -1
+g_cnt_failed := -1
+g_lc_passed := -1
+g_lc_failed := -1
+g_lc_summary := false
+g_errcnt_max := -1
+g_errcnt_found := false
+g_num_val := -1
+g_num_end := 0
+g_first_data := alloc(u8, 0)
+g_first_off := 0
+g_first_len := 0
+g_have_first := false
+g_dist_pool := alloc(u8, 1048576)
+g_dist_used := 0
+g_dist_off := alloc(i64, 8192)
+g_dist_len := alloc(i64, 8192)
+g_dist_next := alloc(i64, 8192)
+g_dist_bucket := alloc(i64, 16384)
+g_ndistinct := 0
+g_esc_buf := alloc(u8, 8192)
+
+fn cmp_idx(a:i64, b:i64) -> i64 {
+  pa := sub(g_path_pool, g_f_off[a], g_f_off[a] + g_f_len[a])
+  pb := sub(g_path_pool, g_f_off[b], g_f_off[b] + g_f_len[b])
+  ret cmp_str(pa, pb)
+}
+// ---- FNV-1a 64 (no bitwise ops in Tok: xor touches low byte only) ----
+fn fnv_reset() { g_fnv = -3750763034362895579 }
+fn fnv_byte(b:u8) {
+  q := g_fnv / 256
+  r := g_fnv % 256
+  low := r
+  high := q
+  if r < 0 { low = r + 256; high = q - 1 }
+  x := 0
+  p := 1
+  for p < 256 {
+    lb := (low / p) % 2
+    bb := i64(b) / p % 2
+    if lb != bb { x += p }
+    p *= 2
+  }
+  g_fnv = (high * 256 + x) * 1099511628211
+}
+fn fnv_bytes(data:[]u8) {
+  for i in 0..len(data) { fnv_byte(data[i]) }
+}
+fn fnv_decimal(n:i64) {
+  if n < 0 { fnv_byte('-'); n = 0 - n }
+  buf := alloc(u8, 24)
+  k := 0
+  if n == 0 { fnv_byte('0'); ret; }
+  for n > 0 {
+    buf[k] = u8(48 + n % 10)
+    k += 1
+    n = n / 10
+  }
+  for k > 0 { k -= 1; fnv_byte(buf[k]) }
+}
+fn fnv_hex() -> []u8 {
+  holder := alloc(i64, 1)
+  holder[0] = g_fnv
+  raw := alloc(u8, 8)
+  memcpy(addr(raw), addr(holder), 8)
+  digits := "0123456789abcdef"
+  pos := 0
+  bi := 7
+  for bi >= 0 {
+    g_hex_buf[pos] = digits[i64(raw[bi]) / 16]
+    g_hex_buf[pos + 1] = digits[i64(raw[bi]) % 16]
+    pos += 2
+    bi -= 1
+  }
+  ret sub(g_hex_buf, 0, 16)
+}
+// ---- count / error-line analysis ----
+fn skip_spaces(a:[]u8, i:i64) -> i64 {
+  for i < len(a) && (a[i] == ' ' || a[i] == 9) { i += 1 }
+  ret i
+}
+fn match_word(a:[]u8, i:i64, w:[]u8) -> bool {
+  if i + len(w) > len(a) { ret false }
+  if !eq_ci(sub(a, i, i + len(w)), w) { ret false }
+  if i + len(w) < len(a) && is_ident(a[i + len(w)]) { ret false }
+  ret true
+}
+fn parse_number(a:[]u8, i:i64) {
+  g_num_val = -1
+  g_num_end = i
+  if i >= len(a) || !is_digit(a[i]) { ret; }
+  n := 0
+  digits := 0
+  for g_num_end < len(a) && is_digit(a[g_num_end]) {
+    if digits < 13 { n = n * 10 + i64(a[g_num_end] - '0') }
+    digits += 1
+    g_num_end += 1
+  }
+  if digits <= 12 { g_num_val = n }
+}
+fn note_passed(v:i64) { if v > g_lc_passed { g_lc_passed = v } }
+fn note_failed(v:i64) { if v > g_lc_failed { g_lc_failed = v } }
+fn note_errcnt(v:i64) {
+  g_errcnt_found = true
+  if v > g_errcnt_max { g_errcnt_max = v }
+}
+// Extract count candidates from one line into g_lc_* / g_errcnt_*.
+// Shapes: N passed, N failed/failure(s), N tests passed/failed,
+// N/M [checks] passed, N of M passed, passed:/failed: N (also =).
+// Numbers glued to a word, decimal point, or slash are ignored, so
+// the denominator of a fraction never counts as a pass count.
+fn extract_counts(line:[]u8) {
+  g_lc_passed = -1
+  g_lc_failed = -1
+  g_lc_summary = false
+  g_errcnt_max = -1
+  g_errcnt_found = false
+  i := 0
+  for i < len(line) {
+    if is_digit(line[i]) {
+      if i > 0 && (is_ident(line[i - 1]) || line[i - 1] == '.' || line[i - 1] == '/') {
+        i += 1
+        continue
+      }
+      parse_number(line, i)
+      v := g_num_val
+      j := g_num_end
+      // A number that is a labelled value (passed: 7 failed: 2) must
+      // not be re-read as a count for the following word.
+      b := i - 1
+      for b >= 0 && (line[b] == ' ' || line[b] == 9) { b -= 1 }
+      if b >= 0 && (line[b] == ':' || line[b] == '=') {
+        b -= 1
+        for b >= 0 && (line[b] == ' ' || line[b] == 9) { b -= 1 }
+        if b >= 0 && is_ident(line[b]) { i = j; continue }
+      }
+      k := skip_spaces(line, j)
+      if k < len(line) && line[k] == '/' {
+        parse_number(line, skip_spaces(line, k + 1))
+        m := g_num_val
+        k2 := skip_spaces(line, g_num_end)
+        if match_word(line, k2, "checks") { k2 = skip_spaces(line, k2 + 6) }
+        if v >= 0 && m >= v && match_word(line, k2, "passed") {
+          note_passed(v)
+          note_failed(m - v)
+          g_lc_summary = true
+        }
+      } else if match_word(line, k, "of") {
+        parse_number(line, skip_spaces(line, k + 2))
+        m := g_num_val
+        k2 := skip_spaces(line, g_num_end)
+        if match_word(line, k2, "tests") { k2 = skip_spaces(line, k2 + 5) }
+        if v >= 0 && m >= v && match_word(line, k2, "passed") {
+          note_passed(v)
+          note_failed(m - v)
+          g_lc_summary = true
+        }
+      } else if match_word(line, k, "passed") {
+        if v >= 0 { note_passed(v) }
+      } else if match_word(line, k, "failed") || match_word(line, k, "failure") || match_word(line, k, "failures") {
+        if v >= 0 { note_failed(v); note_errcnt(v) }
+      } else if match_word(line, k, "tests") {
+        k2 := skip_spaces(line, k + 5)
+        if match_word(line, k2, "passed") {
+          if v >= 0 { note_passed(v); g_lc_summary = true }
+        } else if match_word(line, k2, "failed") {
+          if v >= 0 { note_failed(v); note_errcnt(v); g_lc_summary = true }
+        }
+      } else if match_word(line, k, "error") || match_word(line, k, "errors") || match_word(line, k, "warning") || match_word(line, k, "warnings") || match_word(line, k, "warn") {
+        if v >= 0 { note_errcnt(v) }
+      }
+      i = j
+      continue
+    }
+    if is_alpha(line[i]) {
+      j := i
+      for j < len(line) && is_ident(line[j]) { j += 1 }
+      w := sub(line, i, j)
+      k := skip_spaces(line, j)
+      if k < len(line) && (line[k] == ':' || line[k] == '=') {
+        parse_number(line, skip_spaces(line, k + 1))
+        v := g_num_val
+        if v >= 0 {
+          if eq_ci(w, "passed") { note_passed(v) }
+          else if eq_ci(w, "failed") || eq_ci(w, "failure") || eq_ci(w, "failures") {
+            note_failed(v); note_errcnt(v)
+          } else if eq_ci(w, "error") || eq_ci(w, "errors") || eq_ci(w, "warning") || eq_ci(w, "warnings") {
+            note_errcnt(v)
+          }
+        }
+      }
+      i = j
+      continue
+    }
+    i += 1
+  }
+  if contains_ci(line, "test result:") { g_lc_summary = true }
+  if g_lc_passed >= 0 && g_lc_failed >= 0 { g_lc_summary = true }
+}
+fn reset_counts() {
+  g_gen_passed = -1
+  g_gen_failed = -1
+  g_sum_passed = -1
+  g_sum_failed = -1
+  g_cnt_passed = -1
+  g_cnt_failed = -1
+}
+// Summary lines (cargo test result, fractions, N tests passed, or a
+// line carrying both counts) win; otherwise the maximum seen wins.
+// Counts are never summed, so repeated/echoed summaries and per-test
+// lines cannot inflate them. Each side resolves independently.
+fn parse_counts_line(line:[]u8) {
+  extract_counts(line)
+  if g_lc_summary {
+    if g_lc_passed > g_sum_passed { g_sum_passed = g_lc_passed }
+    if g_lc_failed > g_sum_failed { g_sum_failed = g_lc_failed }
+  } else {
+    if g_lc_passed > g_gen_passed { g_gen_passed = g_lc_passed }
+    if g_lc_failed > g_gen_failed { g_gen_failed = g_lc_failed }
+  }
+}
+fn finalize_counts() {
+  g_cnt_passed = g_gen_passed
+  if g_sum_passed >= 0 { g_cnt_passed = g_sum_passed }
+  g_cnt_failed = g_gen_failed
+  if g_sum_failed >= 0 { g_cnt_failed = g_sum_failed }
+}
+fn is_error_line(line:[]u8) -> bool {
+  // A passing-test line is not an error even if its name mentions
+  // errors/failures: "PASS digest-all-planted-errors".
+  lo := trim_lo(line)
+  t := sub(line, lo, len(line))
+  if starts_ci(t, "pass ") || starts_ci(t, "pass:") { ret false }
+  if starts_ci(t, "[pass") || starts_ci(t, "ok ") { ret false }
+  if contains_ci(line, "panic") || contains_ci(line, "fault") { ret true }
+  if contains_ci(line, "fatal") || contains_ci(line, "exception") { ret true }
+  if contains_ci(line, "segfault") || contains_ci(line, "trap:") { ret true }
+  if contains_ci(line, "assert") || contains_ci(line, "denied") { ret true }
+  if contains_ci(line, "timeout") || contains_ci(line, "timed out") { ret true }
+  if contains_ci(line, "cannot") || contains_ci(line, "unable") { ret true }
+  if contains_ci(line, "test result: ok") { ret false }
+  extract_counts(line)
+  // 0 failed / 0 errors / errors: 0 are counts, not errors.
+  if g_errcnt_found && g_errcnt_max == 0 { ret false }
+  // A line carrying both counts is a summary, not an error itself;
+  // the real failure lines precede it (fallback covers lone summaries).
+  if g_lc_passed >= 0 && g_lc_failed >= 0 { ret false }
+  if contains_ci(line, "no errors") || contains_ci(line, "no failures") { ret false }
+  if contains_ci(line, "no warnings") || contains_ci(line, "no error") { ret false }
+  if g_errcnt_found && g_errcnt_max > 0 { ret true }
+  if contains_ci(line, "error") || contains_ci(line, "failed") { ret true }
+  if contains_ci(line, "failure") || contains_ci(line, "warn") { ret true }
+  ret false
+}
+fn note_distinct(line:[]u8) {
+  bucket := hash_str(line, 16384)
+  idx := g_dist_bucket[bucket] - 1
+  for idx >= 0 {
+    if eq(sub(g_dist_pool, g_dist_off[idx], g_dist_off[idx] + g_dist_len[idx]), line) { ret; }
+    idx = g_dist_next[idx]
+  }
+  if g_ndistinct >= 8192 { ret; }
+  off := pool_copy(g_dist_pool, g_dist_used, line)
+  if off < 0 { ret; }
+  g_dist_off[g_ndistinct] = off
+  g_dist_len[g_ndistinct] = len(line)
+  g_dist_next[g_ndistinct] = g_dist_bucket[bucket] - 1
+  g_dist_bucket[bucket] = g_ndistinct + 1
+  g_dist_used += len(line)
+  g_ndistinct += 1
+}
+// Analyse stored output: counts, first error, distinct errors.
+// First error is trimmed and capped at 200 chars. On failure with
+// no error line, the last non-empty line stands in.
+fn scan_output(data:[]u8, code:i64) {
+  reset_counts()
+  g_ndistinct = 0
+  g_dist_used = 0
+  for i in 0..16384 { g_dist_bucket[i] = 0 }
+  g_first_data = data
+  g_first_off = 0
+  g_first_len = 0
+  g_have_first = false
+  last_off := 0
+  last_len := 0
+  have_last := false
+  i := 0
+  for i < len(data) {
+    j := i
+    for j < len(data) && data[j] != 10 { j += 1 }
+    hi := j
+    if hi > i && data[hi - 1] == 13 { hi -= 1 }
+    line := sub(data, i, hi)
+    lo := trim_lo(line)
+    thi := len(line)
+    for thi > lo && (line[thi - 1] == ' ' || line[thi - 1] == 9) { thi -= 1 }
+    if thi > lo {
+      last_off = i + lo
+      last_len = thi - lo
+      if last_len > 200 { last_len = 200 }
+      have_last = true
+    }
+    parse_counts_line(line)
+    if is_error_line(line) {
+      note_distinct(line)
+      if !g_have_first {
+        g_first_off = i + lo
+        g_first_len = thi - lo
+        if g_first_len > 200 { g_first_len = 200 }
+        if g_first_len < 0 { g_first_len = 0 }
+        g_have_first = true
+      }
+    }
+    i = j + 1
+  }
+  finalize_counts()
+  if !g_have_first && code != 0 && have_last {
+    g_first_off = last_off
+    g_first_len = last_len
+    g_have_first = true
+  }
+}
+// ---- JSON ----
+fn json_escape(s:[]u8, out:[]u8) -> i64 {
+  digits := "0123456789abcdef"
+  n := 0
+  for i in 0..len(s) {
+    c := s[i]
+    if c == '"' { out[n] = '\\'; out[n + 1] = '"'; n += 2 }
+    else if c == '\\' { out[n] = '\\'; out[n + 1] = '\\'; n += 2 }
+    else if c == 10 { out[n] = '\\'; out[n + 1] = 'n'; n += 2 }
+    else if c == 13 { out[n] = '\\'; out[n + 1] = 'r'; n += 2 }
+    else if c == 9 { out[n] = '\\'; out[n + 1] = 't'; n += 2 }
+    else if c < 32 || c == 127 {
+      out[n] = '\\'; out[n + 1] = 'u'; out[n + 2] = '0'; out[n + 3] = '0'
+      out[n + 4] = digits[i64(c) / 16]
+      out[n + 5] = digits[i64(c) % 16]
+      n += 6
+    } else {
+      out[n] = c
+      n += 1
+    }
+  }
+  ret n
+}
+fn print_json_str(s:[]u8) !io {
+  print("\"")
+  i := 0
+  for i < len(s) {
+    hi := i + 512
+    if hi > len(s) { hi = len(s) }
+    n := json_escape(sub(s, i, hi), g_esc_buf)
+    print(sub(g_esc_buf, 0, n))
+    i = hi
+  }
+  print("\"")
+}
+fn print_json_count(v:i64) !io {
+  if v < 0 { print("null") } else { print(v) }
+}
+// ---- tree hash (computed before the command runs) ----
+fn hash_tree() -> i64 !io {
+  fnv_reset()
+  g_hash_files = 0
+  g_hash_bytes = 0
+  mode := alloc(u8, 4)
+  mode[0] = 'r'; mode[1] = 'b'; mode[2] = 0
+  prev := alloc(u8, 0)
+  have_prev := false
+  for fi in 0..g_nfiles {
+    path := file_path(fi)
+    if have_prev && eq(path, prev) { continue }
+    prev = path
+    have_prev = true
+    size := g_f_size[g_f_ord[fi]]
+    buf := alloc(u8, len(path) + 1)
+    for i in 0..len(path) { buf[i] = path[i] }
+    buf[len(path)] = 0
+    fp := fopen(addr(buf), addr(mode))
+    if fp == 0 {
+      eprint("tokproof: cannot read "); eprint(path); eprint("\n")
+      ret 2
+    }
+    fnv_bytes(path)
+    fnv_byte(0)
+    fnv_decimal(size)
+    fnv_byte(0)
+    for true {
+      n := fread(addr(g_io_buf), 1, 65536, fp)
+      if n <= 0 { break }
+      fnv_bytes(sub(g_io_buf, 0, n))
+    }
+    fclose(fp)
+    g_hash_files += 1
+    g_hash_bytes += size
+  }
+  ret 0
+}
+fn collect_and_hash() -> i64 !io {
+  g_walk_all = true
+  if !walk_root(g_root) {
+    eprint("tokproof: cannot read "); eprint(g_root); eprint("\n")
+    ret 2
+  }
+  for i in 0..g_nhash {
+    p := arg(g_hash_idx[i])
+    if g_hash_idx[i] < 0 { p = sub(arg(0 - g_hash_idx[i]), 7, len(arg(0 - g_hash_idx[i]))) }
+    if !walk_root(p) {
+      eprint("tokproof: cannot read "); eprint(p); eprint("\n")
+      ret 2
+    }
+  }
+  if g_walk_overflow {
+    eprint("tokproof: tree too large/deep to hash completely\n")
+    ret 2
+  }
+  sort_files()
+  ret hash_tree()
+}
+// ---- execution: fork/execvp, merged pipe capture, no shell ----
+fn read_clock() !io {
+  ts := alloc(u8, 16)
+  clock_gettime(1, addr(ts))
+  g_now_sec = stat_field(ts, 0, 8)
+  g_now_nsec = stat_field(ts, 8, 8)
+}
+fn run_command() -> i64 !io {
+  ncmd := nargs() - g_cmd_start
+  argv := alloc(i64, ncmd + 1)
+  for i in 0..ncmd {
+    a := arg(g_cmd_start + i)
+    buf := alloc(u8, len(a) + 1)
+    for j in 0..len(a) { buf[j] = a[j] }
+    buf[len(a)] = 0
+    argv[i] = addr(buf)
+  }
+  argv[ncmd] = 0
+  fds := alloc(i32, 2)
+  if pipe(addr(fds)) != 0 {
+    eprint("tokproof: pipe failed\n")
+    ret 2
+  }
+  read_clock()
+  start_sec := g_now_sec
+  start_nsec := g_now_nsec
+  pid := fork()
+  if pid < 0 {
+    eprint("tokproof: fork failed\n")
+    ret 2
+  }
+  if pid == 0 {
+    close(fds[0])
+    dup2(fds[1], 1)
+    dup2(fds[1], 2)
+    if fds[1] > 2 { close(fds[1]) }
+    execvp(argv[0], addr(argv))
+    _exit(127)
+    ret 127
+  }
+  close(fds[1])
+  g_out_len = 0
+  g_out_total = 0
+  newlines := 0
+  last_byte := 10
+  retries := 0
+  for true {
+    n := read(fds[0], addr(g_io_buf), 65536)
+    if n == 0 { break }
+    if n < 0 {
+      retries += 1
+      if retries > 1000 { break }
+      continue
+    }
+    retries = 0
+    g_out_total += n
+    for i in 0..n {
+      if g_io_buf[i] == 10 { newlines += 1 }
+    }
+    last_byte = i64(g_io_buf[n - 1])
+    room := len(g_out) - g_out_len
+    take := n
+    if take > room { take = room }
+    for i in 0..take { g_out[g_out_len + i] = g_io_buf[i] }
+    g_out_len += take
+  }
+  close(fds[0])
+  g_truncated = g_out_total > g_out_len
+  g_out_lines = newlines
+  if g_out_total > 0 && last_byte != 10 { g_out_lines += 1 }
+  status := alloc(i32, 1)
+  wp := waitpid(pid, addr(status), 0)
+  tries := 0
+  for wp < 0 && tries < 1000 {
+    wp = waitpid(pid, addr(status), 0)
+    tries += 1
+  }
+  read_clock()
+  g_duration_ms = ((g_now_sec - start_sec) * 1000000000 + (g_now_nsec - start_nsec)) / 1000000
+  if g_duration_ms < 0 { g_duration_ms = 0 }
+  st := i64(status[0])
+  low := st % 128
+  if low == 0 {
+    g_exit_code = (st / 256) % 256
+  } else {
+    g_exit_code = 128 + low
+  }
+  ret 0
+}
+// ---- receipt ----
+fn print_receipt() !io {
+  if g_json {
+    print("{\"cmd\":[")
+    for i in g_cmd_start..nargs() {
+      if i > g_cmd_start { print(",") }
+      print_json_str(arg(i))
+    }
+    print("],\"exit\":"); print(g_exit_code)
+    print(",\"duration_ms\":"); print(g_duration_ms)
+    print(",\"result\":")
+    if g_exit_code == 0 { print("\"pass\"") } else { print("\"fail\"") }
+    print(",\"passed\":"); print_json_count(g_cnt_passed)
+    print(",\"failed\":"); print_json_count(g_cnt_failed)
+    print(",\"tree_hash\":\"fnv1a64:"); print(fnv_hex()); print("\"")
+    print(",\"files\":"); print(g_hash_files)
+    print(",\"bytes\":"); print(g_hash_bytes)
+    print(",\"root\":"); print_json_str(g_root)
+    print(",\"first_error\":")
+    if g_have_first {
+      print_json_str(sub(g_first_data, g_first_off, g_first_off + g_first_len))
+    } else {
+      print("null")
+    }
+    print(",\"output_lines\":"); print(g_out_lines)
+    print(",\"output_bytes\":"); print(g_out_total)
+    print(",\"distinct_errors\":"); print(g_ndistinct)
+    print(",\"truncated\":")
+    if g_truncated { print("true") } else { print("false") }
+    print("}\n")
+    ret;
+  }
+  print("# tokproof\n")
+  print("cmd:")
+  for i in g_cmd_start..nargs() { print(" "); print(arg(i)) }
+  print("\n")
+  print("exit: "); print(g_exit_code)
+  print("  duration_ms: "); print(g_duration_ms)
+  print("  result: ")
+  if g_exit_code == 0 { print("PASS\n") } else { print("FAIL\n") }
+  if g_cnt_passed < 0 && g_cnt_failed < 0 {
+    print("counts: unknown\n")
+  } else {
+    print("counts: passed=")
+    if g_cnt_passed < 0 { print("unknown") } else { print(g_cnt_passed) }
+    print(" failed=")
+    if g_cnt_failed < 0 { print("unknown") } else { print(g_cnt_failed) }
+    print("\n")
+  }
+  print("tree: fnv1a64:"); print(fnv_hex())
+  print(" files="); print(g_hash_files)
+  print(" bytes="); print(g_hash_bytes)
+  print(" root="); print(g_root); print("\n")
+  print("first_error: ")
+  if g_have_first {
+    print(sub(g_first_data, g_first_off, g_first_off + g_first_len))
+  } else {
+    print("none")
+  }
+  print("\n")
+  print("output: lines="); print(g_out_lines)
+  print(" bytes="); print(g_out_total)
+  print(" distinct_errors="); print(g_ndistinct)
+  if g_truncated { print(" truncated") }
+  print("\n")
+}
+fn usage() !io {
+  eprint("usage: tokproof [--json] [--root DIR] [--hash PATH]... -- command args...\n")
+  eprint("       tokproof [--json] [--root DIR] [--hash PATH]... command args...\n")
+  eprint("       tokproof --selftest | --help\n")
+  eprint("Runs the command (no shell), prints a proof receipt: exit, duration,\n")
+  eprint("parsed pass/fail counts, first error, and an FNV-1a hash of the tree\n")
+  eprint("(--root, default ., plus each --hash path) taken before the run.\n")
+  eprint("Exit code mirrors the command (128+signal); usage errors exit 2.\n")
+}
+fn selftest() -> i64 !io {
+  fails := selftest_core()
+  reset_counts(); parse_counts_line("12 passed, 0 failed"); finalize_counts()
+  if g_cnt_passed != 12 || g_cnt_failed != 0 { fails += 1; eprint("FAIL counts basic\n") }
+  reset_counts(); parse_counts_line("test result: ok. 297 passed; 0 failed; 2 ignored"); finalize_counts()
+  if g_cnt_passed != 297 || g_cnt_failed != 0 { fails += 1; eprint("FAIL counts cargo\n") }
+  reset_counts(); parse_counts_line("== 3 failed, 10 passed in 1.2s =="); finalize_counts()
+  if g_cnt_passed != 10 || g_cnt_failed != 3 { fails += 1; eprint("FAIL counts pytest\n") }
+  reset_counts(); parse_counts_line("62/62 checks passed"); finalize_counts()
+  if g_cnt_passed != 62 || g_cnt_failed != 0 { fails += 1; eprint("FAIL counts fraction\n") }
+  reset_counts(); parse_counts_line("3/10 passed"); finalize_counts()
+  if g_cnt_passed != 3 || g_cnt_failed != 7 { fails += 1; eprint("FAIL counts fraction fail\n") }
+  reset_counts(); parse_counts_line("5 tests passed"); finalize_counts()
+  if g_cnt_passed != 5 || g_cnt_failed != -1 { fails += 1; eprint("FAIL counts tests passed\n") }
+  reset_counts()
+  parse_counts_line("100 passed")
+  parse_counts_line("test result: ok. 12 passed; 1 failed")
+  finalize_counts()
+  if g_cnt_passed != 12 || g_cnt_failed != 1 { fails += 1; eprint("FAIL counts summary wins\n") }
+  reset_counts()
+  parse_counts_line("10 passed")
+  parse_counts_line("10 passed")
+  finalize_counts()
+  if g_cnt_passed != 10 { fails += 1; eprint("FAIL counts no summing\n") }
+  reset_counts(); parse_counts_line("passed: 7 failed: 2"); finalize_counts()
+  if g_cnt_passed != 7 || g_cnt_failed != 2 { fails += 1; eprint("FAIL counts colon\n") }
+  fnv_reset()
+  if !eq(fnv_hex(), "cbf29ce484222325") { fails += 1; eprint("FAIL fnv empty\n") }
+  fnv_reset(); fnv_bytes("a")
+  if !eq(fnv_hex(), "af63dc4c8601ec8c") { fails += 1; eprint("FAIL fnv a\n") }
+  fnv_reset(); fnv_bytes("foobar")
+  if !eq(fnv_hex(), "85944171f73967e8") { fails += 1; eprint("FAIL fnv foobar\n") }
+  raw := alloc(u8, 6)
+  raw[0] = 'a'; raw[1] = '"'; raw[2] = '\\'; raw[3] = 10; raw[4] = 9; raw[5] = 1
+  en := json_escape(raw, g_esc_buf)
+  if en != 15 { fails += 1; eprint("FAIL json escape len\n") }
+  if !eq(sub(g_esc_buf, 0, 9), "a\\\"\\\\\\n\\t") { fails += 1; eprint("FAIL json escape body\n") }
+  if g_esc_buf[9] != '\\' || g_esc_buf[10] != 'u' || g_esc_buf[14] != '1' {
+    fails += 1; eprint("FAIL json escape control\n")
+  }
+  if is_error_line("0 failed") { fails += 1; eprint("FAIL err 0 failed\n") }
+  if is_error_line("12 passed, 0 failed") { fails += 1; eprint("FAIL err summary zero\n") }
+  if is_error_line("test result: ok. 5 passed; 0 failed") { fails += 1; eprint("FAIL err cargo ok\n") }
+  if is_error_line("0 errors") { fails += 1; eprint("FAIL err 0 errors\n") }
+  if is_error_line("0 warnings") { fails += 1; eprint("FAIL err 0 warnings\n") }
+  if is_error_line("12 passed, 3 failed") { fails += 1; eprint("FAIL err pure summary\n") }
+  if !is_error_line("error: boom") { fails += 1; eprint("FAIL err error\n") }
+  if !is_error_line("warning: unused variable") { fails += 1; eprint("FAIL err warning\n") }
+  if !is_error_line("test foo ... FAILED") { fails += 1; eprint("FAIL err FAILED\n") }
+  if !is_error_line("3 errors found") { fails += 1; eprint("FAIL err 3 errors\n") }
+  if is_error_line("PASS digest-all-planted-errors") { fails += 1; eprint("FAIL err pass line\n") }
+  if is_error_line("ok 12 - handles failures") { fails += 1; eprint("FAIL err ok line\n") }
+  scan_output("noise\nerror: boom\nerror: boom\nwarning: meh\n12 passed, 0 failed\n", 0)
+  if g_ndistinct != 2 { fails += 1; eprint("FAIL scan distinct\n") }
+  if !g_have_first || !eq(sub(g_first_data, g_first_off, g_first_off + g_first_len), "error: boom") {
+    fails += 1; eprint("FAIL scan first\n")
+  }
+  if g_cnt_passed != 12 || g_cnt_failed != 0 { fails += 1; eprint("FAIL scan counts\n") }
+  scan_output("all good\nlast line here\n", 1)
+  if g_ndistinct != 0 { fails += 1; eprint("FAIL scan fallback distinct\n") }
+  if !g_have_first || !eq(sub(g_first_data, g_first_off, g_first_off + g_first_len), "last line here") {
+    fails += 1; eprint("FAIL scan fallback first\n")
+  }
+  if g_cnt_passed != -1 || g_cnt_failed != -1 { fails += 1; eprint("FAIL scan unknown counts\n") }
+  if fails == 0 { print("selftest: all passed\n"); ret 0 }
+  eprint("selftest: failures\n")
+  ret 1
+}
+fn main() -> i64 !io {
+  i := 1
+  for i < nargs() {
+    a := arg(i)
+    if eq(a, "--") {
+      g_cmd_start = i + 1
+      i = nargs()
+      break
+    } else if eq(a, "--help") || eq(a, "-h") {
+      usage()
+      ret 0
+    } else if eq(a, "--selftest") {
+      ret selftest()
+    } else if eq(a, "--json") {
+      g_json = true
+      i += 1
+    } else if eq(a, "--root") {
+      if i + 1 >= nargs() { usage(); ret 2 }
+      g_root = arg(i + 1)
+      g_have_root = true
+      i += 2
+    } else if starts_ci(a, "--root=") {
+      g_root = sub(a, 7, len(a))
+      if len(g_root) == 0 { usage(); ret 2 }
+      g_have_root = true
+      i += 1
+    } else if eq(a, "--hash") {
+      if i + 1 >= nargs() || g_nhash >= 64 { usage(); ret 2 }
+      g_hash_idx[g_nhash] = i + 1
+      g_nhash += 1
+      i += 2
+    } else if starts_ci(a, "--hash=") {
+      if len(a) <= 7 || g_nhash >= 64 { usage(); ret 2 }
+      // store a synthetic index: rewrite via a second pass is overkill;
+      // --hash=PATH is handled by keeping the arg and stripping later.
+      g_hash_idx[g_nhash] = 0 - i
+      g_nhash += 1
+      i += 1
+    } else if starts_ci(a, "--") {
+      eprint("tokproof: unknown option "); eprint(a); eprint("\n")
+      usage()
+      ret 2
+    } else {
+      g_cmd_start = i
+      i = nargs()
+      break
+    }
+  }
+  if g_cmd_start == 0 || g_cmd_start >= nargs() { usage(); ret 2 }
+  rc := collect_and_hash()
+  if rc != 0 { ret rc }
+  rc = run_command()
+  if rc != 0 { ret rc }
+  scan_output(sub(g_out, 0, g_out_len), g_exit_code)
+  print_receipt()
+  ret g_exit_code
+}

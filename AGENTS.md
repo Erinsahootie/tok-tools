@@ -1,8 +1,9 @@
 # AGENTS.md — tok-tools, for coding AIs
 
 AI tools written in Tok: tokpack (context packer), tokindex
-(codebase indexer), tokdigest (log digester), plus an MCP server
-exposing them and the Tok compiler to other AIs. MIT.
+(codebase indexer), tokdigest (log digester), tokpatch (anchored
+patcher), tokproof (proof receipts), tokbrief (repo briefs), tokdiag (log -> JSON diagnostics), plus
+an MCP server exposing them and the Tok compiler to other AIs. MIT.
 
 ## Use these instead of burning context
 
@@ -13,6 +14,14 @@ exposing them and the Tok compiler to other AIs. MIT.
   callers/blast radius; `def`/`refs`/`callers`/`stats` as needed.
   Heuristic parsing: verify before surgery.
 - Long logs: `./tokdigest <log>` — never drop a distinct error.
+- Editing: `./tokpatch --check --root <dir> < change.patch` first,
+  then without `--check` to apply. Anchors must match exactly once;
+  a refusal means the file drifted — re-pack, don't force it.
+  Format in tokpatch.md.
+- Proving: `./tokproof --json --root <dir> -- <test command>` and
+  cite the receipt (counts + tree hash), not the raw log.
+- Onboarding a repo: `./tokbrief <dir> --budget 1200` (stdout);
+  `--write` only when asked, never clobber an existing brief.
 - If you have MCP, connect `mcp/tok_mcp_server.py` (config in
   mcp/README.md) and call the same tools natively, plus
   `tok_reference` before writing Tok, `tok_compile`/`tok_run`
@@ -24,18 +33,19 @@ exposing them and the Tok compiler to other AIs. MIT.
 Needs sibling `../tok-lang` (override `TOK_LANG=`), Python 3, clang.
 
 ```sh
-./build.sh                 # tokc.py compiles pack/index/digest .tok
+./build.sh                 # tokc.py compiles all seven .tok tools
 ./build.sh --selfhost      # self-hosted Tok compiler compiles them
 python3 tests/run_tests.py       # tool integration checks
 python3 mcp/tests/test_mcp.py    # MCP protocol + tool checks
-./tokpack --selftest && ./tokindex --selftest && ./tokdigest --selftest
+for t in tokpack tokindex tokdigest tokpatch tokproof tokbrief tokdiag; do ./$t --selftest; done
 ```
 
 ## Changing the tools
 
-Sources are `pack.tok`, `index.tok`, `digest.tok`. Tok has no
-imports, so the shared core (directory walking via `extern fn`
-libc, string helpers, sorting) is duplicated in pack/index —
+Sources are `pack.tok`, `index.tok`, `digest.tok`, `patch.tok`,
+`proof.tok`, `brief.tok`. The tools predate Tok modules (`use`), so the shared core
+(directory walking via `extern fn` libc, string helpers, sorting)
+is duplicated in pack/index/proof/brief —
 keep copies in sync. Read `../tok-lang/book/Tok-for-AI.md`
 before writing Tok; implemented subset only. The MCP server is
 Python stdlib only (`mcp/tok_mcp_server.py`) — keep it that way:

@@ -1,1 +1,13 @@
-{"$schema":"https://static.modelcontextprotocol.io/schemas/2025-09-29/server.schema.json","description":"Context packer, codebase indexer, log digester, and Tok compiler/runner/reference — token-saving tools for AI readers, written in Tok.","name":"io.github.Erinsahootie/tok-tools","packages":[],"repository":{"source":"github","url":"https://github.com/Erinsahootie/tok-tools"},"title":"Tok Tools","version":"0.1.0","websiteUrl":"https://github.com/Erinsahootie/tok-lang"}
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-09-29/server.schema.json",
+  "description": "Context packer, codebase indexer, log digester, anchored patcher, proof receipts, repo briefs, and Tok compiler/runner/reference \u2014 token-saving tools for AI readers, written in Tok.",
+  "name": "io.github.Erinsahootie/tok-tools",
+  "packages": [],
+  "repository": {
+    "source": "github",
+    "url": "https://github.com/Erinsahootie/tok-tools"
+  },
+  "title": "Tok Tools",
+  "version": "0.1.0",
+  "websiteUrl": "https://github.com/Erinsahootie/tok-lang"
+}

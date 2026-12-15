@@ -1,0 +1,161 @@
+// tokdiag — compiler/test errors -> tiny structured JSON.
+// Usage: tokdiag FILE | tokdiag --selftest
+// Recognises tokc errors ("tokc: FILE: line N: MSG"), traps
+// ("trap: MSG"), test failures ("FAIL ...", "... failed"),
+// and generic "error" lines. Everything else is dropped, so an
+// AI gets the diagnostics without the log around them.
+
+fn eq(a:[]u8, b:[]u8) -> bool {
+  if len(a) != len(b) { ret false }
+  for i in 0..len(a) {
+    if a[i] != b[i] { ret false }
+  }
+  ret true
+}
+fn starts(s:[]u8, p:[]u8) -> bool {
+  if len(s) < len(p) { ret false }
+  for i in 0..len(p) {
+    if s[i] != p[i] { ret false }
+  }
+  ret true
+}
+fn find(s:[]u8, p:[]u8) -> i64 {
+  if len(p) == 0 || len(s) < len(p) { ret 0 - 1 }
+  for i in 0..len(s) - len(p) + 1 {
+    ok := true
+    for j in 0..len(p) {
+      if s[i + j] != p[j] { ok = false }
+    }
+    if ok { ret i }
+  }
+  ret 0 - 1
+}
+fn json_str(s:[]u8) !io {
+  print("\"")
+  for c in s {
+    if c == '"' { print("\\\"") }
+    else if c == '\\' { print("\\\\") }
+    else if c < 32 { print(" ") }
+    else {
+      one := alloc(u8, 1)
+      one[0] = c
+      print(one)
+    }
+  }
+  print("\"")
+}
+fn parse_int(s:[]u8, at:i64) -> i64 {
+  n := 0
+  i := at
+  for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+    n = n * 10 + i64(s[i] - '0')
+    i += 1
+  }
+  ret n
+}
+
+count := 0
+shown := 0
+emit_line := 0
+fn emit(kind:[]u8, file:[]u8, msg:[]u8) !io {
+  count += 1
+  if shown >= 50 { ret }
+  if shown > 0 { print(",") }
+  shown += 1
+  print("{\"kind\":")
+  json_str(kind)
+  print(",\"file\":")
+  json_str(file)
+  print(",\"line\":")
+  print(emit_line)
+  print(",\"msg\":")
+  json_str(msg)
+  print("}")
+}
+fn diag_line(s:[]u8) !io {
+  emit_line = 0
+  if starts(s, "tokc: ") {
+    rest := sub(s, 6, len(s))
+    at := find(rest, ": line ")
+    if at >= 0 {
+      file := sub(rest, 0, at)
+      line := parse_int(rest, at + 7)
+      colon := find(sub(rest, at + 7, len(rest)), ": ")
+      msg := rest
+      if colon >= 0 {
+msg = sub(rest, at + 7 + colon + 2, len(rest))
+      }
+      emit_line = line
+      emit("compile", file, msg)
+      ret
+    }
+    emit("compile", "", rest)
+    ret
+  }
+  if starts(s, "trap: ") {
+    emit("trap", "", sub(s, 6, len(s)))
+    ret
+  }
+  if starts(s, "FAIL") ||
+     (find(s, " failed") >= 0 && find(s, "0 failed") < 0) ||
+     find(s, "AssertionError") >= 0 {
+    emit("test", "", s)
+    ret
+  }
+  if find(s, "error") >= 0 || find(s, "Error") >= 0 {
+    emit("error", "", s)
+  }
+}
+fn diag_text(text:[]u8) !io {
+  print("{\"diags\":[")
+  start := 0
+  for i in 0..len(text) {
+    if text[i] == 10 {
+      if i > start { diag_line(sub(text, start, i)) }
+      start = i + 1
+    }
+  }
+  if len(text) > start {
+    diag_line(sub(text, start, len(text)))
+  }
+  print("],\"count\":")
+  print(count)
+  print(",\"shown\":")
+  print(shown)
+  print("}\n")
+}
+fn load(path:[]u8) -> ![]u8 !io {
+  ret tryreadfile(path)
+}
+fn selftest() -> i64 !io {
+  fails := 0
+  if !eq("abc", "abc") { fails += 1 }
+  if eq("abc", "abd") { fails += 1 }
+  if find("tokc: x.tok: line 3: bad", ": line ") != 11 {
+    fails += 1
+  }
+  if parse_int("line 42: x", 5) != 42 { fails += 1 }
+  if !starts("trap: boom", "trap: ") { fails += 1 }
+  if fails == 0 {
+    print("selftest: all passed\n")
+    ret 0
+  }
+  eprint("selftest: failures\n")
+  ret 1
+}
+fn main() -> i64 !io {
+  if nargs() < 2 {
+    eprint("usage: tokdiag FILE | tokdiag --selftest\n")
+    ret 2
+  }
+  if eq(arg(1), "--selftest") { ret selftest() }
+  r := load(arg(1))
+  match r {
+    Ok(text) => { diag_text(text); ret 0 }
+    Err(code) => {
+      eprint("tokdiag: cannot read file\n")
+      ret 1
+    }
+  }
+  ret 1
+}

@@ -9,12 +9,15 @@ for the Tok language itself:
   tokpack       pack a repo's relevant slices under a token budget
   tokindex      defs / refs / callers / blast radius of a symbol
   tokdigest     collapse a log, keep every distinct error
+  tokpatch      apply a tiny anchored patch, all-or-nothing
+  tokproof      run a command, return a tiny proof receipt
+  tokbrief      generate an llms.txt / AGENTS.md repo brief in budget
   tok_compile   Tok source -> RISC-V or x86-64 assembly
   tok_run       compile + run Tok source natively (x86-64)
   tok_reference slice of the Tok-for-AI book, on demand
 
 Layout expected (all overridable by environment):
-  TOK_TOOLS_DIR  dir containing tokpack/tokindex/tokdigest binaries
+  TOK_TOOLS_DIR  dir containing the tok tool binaries
                  (default: parent of this file's directory)
   TOK_LANG_DIR   tok-lang checkout (tokc.py, book/Tok-for-AI.md)
                  (default: ../tok-lang beside TOK_TOOLS_DIR)
@@ -23,13 +26,15 @@ Layout expected (all overridable by environment):
   TOK_MCP_NO_AUTOBUILD=1  do not run build.sh if binaries missing
 
 Security, plainly: this is a local stdio server; whoever can launch
-it already has local access. tokpack/tokindex/tokdigest read files
-under the directories you pass. tok_run EXECUTES the Tok source you
-give it as a native binary — Tok has extern fn C interop, so treat
-source as arbitrary code. It runs in a temp dir with a timeout and
-a trimmed environment, but it is NOT a sandbox and network access
-is NOT blocked. Only run source you trust, or set TOK_MCP_ROOTS and
-leave tok_run to clients you trust.
+it already has local access. tokpack/tokindex/tokdigest/tokbrief read
+files under the directories you pass; tokpatch WRITES under its root
+(only when apply=true; default is a dry-run check); tokproof and
+tok_run EXECUTE the command/source you give them as native programs
+— Tok has extern fn C interop, so treat source as arbitrary code.
+tok_run runs in a temp dir with a timeout and a trimmed
+environment, but neither is a sandbox and network access is NOT
+blocked. Only run commands/source you trust, or set TOK_MCP_ROOTS
+and leave execution to clients you trust.
 """
 import json
 import os
@@ -78,7 +83,9 @@ def check_root(path):
 
 
 def ensure_binaries():
-    bins = {n: TOOLS_DIR / n for n in ("tokpack", "tokindex", "tokdigest")}
+    bins = {n: TOOLS_DIR / n for n in ("tokpack", "tokindex", "tokdigest",
+                                       "tokpatch", "tokproof", "tokbrief",
+                                       "tokdiag")}
     missing = [n for n, p in bins.items() if not (p.is_file() and os.access(p, os.X_OK))]
     if missing and not os.environ.get("TOK_MCP_NO_AUTOBUILD"):
         build = TOOLS_DIR / "build.sh"
@@ -198,6 +205,94 @@ def t_tokdigest(a):
         raise ToolError("text must be a string")
     return tool_result_from_process(
         run_cmd(cmd, inp=text, timeout=120), "tokdigest")
+
+
+def t_tokpatch(a):
+    bins = ensure_binaries()
+    patch = req_str(a, "patch")
+    if len(patch) > MAX_SOURCE_CHARS:
+        raise ToolError(f"patch too large (>{MAX_SOURCE_CHARS} chars)")
+    root = check_root(a.get("root") or a.get("dir") or ".")
+    if not root.is_dir():
+        raise ToolError(f"root is not a directory: {root}")
+    apply_ = a.get("apply", False)
+    if not isinstance(apply_, bool):
+        raise ToolError("apply must be a boolean")
+    cmd = [str(bins["tokpatch"]), "--root", str(root)]
+    if not apply_:
+        cmd.append("--check")
+    # exit 1 = refusal (anchor drift etc.): isError so the model notices,
+    # with the one-line refuse reason in the text.
+    return tool_result_from_process(run_cmd(cmd, inp=patch, timeout=60), "tokpatch")
+
+
+def t_tokproof(a):
+    bins = ensure_binaries()
+    command = a.get("command")
+    if (not isinstance(command, list) or not command
+            or not all(isinstance(x, str) and x for x in command)):
+        raise ToolError("command must be a non-empty array of strings")
+    root = check_root(a.get("root") or a.get("dir") or ".")
+    if not root.is_dir():
+        raise ToolError(f"root is not a directory: {root}")
+    cmd = [str(bins["tokproof"]), "--json", "--root", str(root)]
+    for h in a.get("hash_paths") or []:
+        if not isinstance(h, str):
+            raise ToolError("hash_paths must be strings")
+        cmd += ["--hash", str(check_root(h))]
+    cmd += ["--"] + command
+    timeout = a.get("timeout_seconds", 120)
+    if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) \
+            or not 0 < timeout <= 600:
+        raise ToolError("timeout_seconds must be a number in (0, 600]")
+    r = run_cmd(cmd, timeout=timeout)
+    # tokproof mirrors the wrapped exit code: a failing command is a
+    # normal receipt, flagged isError so the model notices the failure.
+    structured = {"exit_code": r.returncode, "stdout": r.stdout,
+                  "stderr": r.stderr}
+    try:
+        structured["receipt"] = json.loads(r.stdout)
+    except (ValueError, TypeError):
+        pass
+    return result(r.stdout + (r.stderr if r.stderr.strip() else ""),
+                  structured, is_error=r.returncode != 0)
+
+
+def t_tokbrief(a):
+    bins = ensure_binaries()
+    d = check_root(a.get("dir") or ".")
+    if not d.is_dir():
+        raise ToolError(f"dir is not a directory: {d}")
+    budget = a.get("budget", 1200)
+    if not isinstance(budget, int) or isinstance(budget, bool) or budget < 100:
+        raise ToolError("budget must be an integer >= 100")
+    fmt = a.get("format", "llms")
+    if fmt not in ("llms", "agents"):
+        raise ToolError("format must be llms or agents")
+    cmd = [str(bins["tokbrief"]), str(d), "--budget", str(budget),
+           "--format", fmt]
+    write = a.get("write", False)
+    force = a.get("force", False)
+    if not isinstance(write, bool) or not isinstance(force, bool):
+        raise ToolError("write/force must be booleans")
+    if write:
+        cmd.append("--write")
+    if force:
+        cmd.append("--force")
+    return tool_result_from_process(run_cmd(cmd, timeout=120), "tokbrief")
+
+
+
+def t_tokdiag(a):
+    bins = ensure_binaries()
+    log = a.get("log")
+    if not isinstance(log, str) or not log:
+        raise ToolError("log must be a non-empty string (path to a log file)")
+    p = check_root(log)
+    if not p.is_file():
+        raise ToolError(f"log is not a file: {p}")
+    return tool_result_from_process(
+        run_cmd([str(bins["tokdiag"]), str(p)], timeout=60), "tokdiag")
 
 
 def tokc_path():
@@ -403,6 +498,88 @@ TOOLS = [
         "handler": t_tokdigest,
     },
     {
+        "name": "tokpatch",
+        "description": (
+            "Apply a tiny anchored patch instead of rewriting whole files. "
+            "Format: '@file path' then '@find'/'@insert-after'/"
+            "'@insert-before'/'@delete' with exact anchor lines, "
+            "'@replace'/'@with' new lines, '@end'; '@create path' for new "
+            "files. All anchors are verified before anything is written: "
+            "missing/ambiguous anchor refuses the whole patch untouched "
+            "with a one-line reason. DEFAULT IS DRY-RUN (check only); set "
+            "apply=true to write. Report includes tokens saved vs "
+            "rewriting the files. Paths are relative to root; absolute "
+            "and .. paths are refused."),
+        "inputSchema": {"type": "object", "properties": {
+            "patch": {"type": "string", "description": "Anchored patch text"},
+            "root": {"type": "string",
+                     "description": "Directory patch paths are relative to"},
+            "apply": {"type": "boolean", "default": False,
+                      "description": "False = check only, write nothing"}},
+            "required": ["patch"]},
+        "handler": t_tokpatch,
+    },
+    {
+        "name": "tokproof",
+        "description": (
+            "Run a build/test command and get a tiny proof receipt "
+            "instead of its full output: exit code, duration, parsed "
+            "passed/failed counts, first distinct error, and a hash of "
+            "the working tree tying the receipt to the code state. Cite "
+            "the receipt instead of asserting tests pass. Exit mirrors "
+            "the command; a failing command returns isError with the "
+            "receipt. WARNING: executes the command you give it — only "
+            "run commands you trust."),
+        "inputSchema": {"type": "object", "properties": {
+            "command": {"type": "array", "items": {"type": "string"},
+                        "description": "Command argv, e.g. [\"cargo\", \"test\"]"},
+            "root": {"type": "string",
+                     "description": "Tree to hash (default cwd)"},
+            "hash_paths": {"type": "array", "items": {"type": "string"},
+                           "description": "Extra files/dirs to include in the hash"},
+            "timeout_seconds": {"type": "number", "exclusiveMinimum": 0,
+                                "maximum": 600, "default": 120}},
+            "required": ["command"]},
+        "handler": t_tokproof,
+    },
+    {
+        "name": "tokbrief",
+        "description": (
+            "Generate an llms.txt or AGENTS.md brief for a repo inside a "
+            "token budget: build/test entry points detected from files, "
+            "top-level map, languages, key files, symbol sample. Use to "
+            "onboard another AI (or yourself next session) without "
+            "reading the repo. Default returns the brief as text and "
+            "writes nothing; write=true writes llms.txt/AGENTS.md and "
+            "refuses to overwrite an existing one without force=true."),
+        "inputSchema": {"type": "object", "properties": {
+            "dir": {"type": "string", "description": "Repository/directory"},
+            "budget": {"type": "integer", "minimum": 100, "default": 1200,
+                       "description": "Token budget for the brief"},
+            "format": {"type": "string", "enum": ["llms", "agents"],
+                       "default": "llms"},
+            "write": {"type": "boolean", "default": False},
+            "force": {"type": "boolean", "default": False,
+                      "description": "Allow overwriting existing brief"}},
+            "required": []},
+        "handler": t_tokbrief,
+    },
+    {
+        "name": "tokdiag",
+        "description": (
+            "Turn a compiler/test log file into tiny structured JSON: "
+            "only the diagnostics (kind/file/line/msg), none of the log "
+            "around them. Recognises tokc errors, traps, test failures "
+            "and generic error lines; caps at 50 shown with a total "
+            "count. Use instead of reading a long failing log into "
+            "context."),
+        "inputSchema": {"type": "object", "properties": {
+            "log": {"type": "string",
+                    "description": "Path to the log file to diagnose"}},
+            "required": ["log"]},
+        "handler": t_tokdiag,
+    },
+    {
         "name": "tok_compile",
         "description": (
             "Compile Tok source to source-annotated assembly (RISC-V or "
@@ -480,7 +657,9 @@ def handle(msg):
             "instructions": (
                 "Tok tools for AI readers. Prefer tokpack over reading "
                 "whole repos, tokindex before changing a symbol, "
-                "tokdigest over raw logs. Call tok_reference before "
+                "tokdigest over raw logs, tokpatch (dry-run first) over "
+                "rewriting files, tokproof receipts over asserting tests "
+                "pass, tokbrief to onboard. Call tok_reference before "
                 "writing Tok code; verify with tok_run."),
         })
     if method == "ping":

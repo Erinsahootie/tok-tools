@@ -1,6 +1,6 @@
 # tok-tools
 
-> Three tools an AI reaches for daily, written in Tok (the
+> Seven tools an AI reaches for daily, written in Tok (the
 > token-efficient language designed for an AI author), plus an
 > MCP server that exposes them — and the Tok compiler — to any
 > MCP-capable AI. MIT licence. An AI's biggest cost is reading;
@@ -18,11 +18,25 @@
 - **tokdigest** (`digest.tok`): collapse a log's repeats, keep
   every distinct error line with context. `./tokdigest boot.log`
   Invariant: no distinct error line is ever dropped.
+- **tokpatch** (`patch.tok`): tiny anchored patch instead of
+  rewriting whole files; all anchors verified before any write,
+  drift/ambiguity refuses everything untouched, tokens saved
+  reported. `./tokpatch --check --root . < change.patch`
+  Format/semantics: tokpatch.md. Dry-run first, always.
+- **tokproof** (`proof.tok`): run a build/test command, get a
+  tiny receipt (exit, duration, passed/failed counts, first
+  distinct error, tree hash) instead of full output.
+  `./tokproof --json -- cargo test` Exit mirrors the command.
+- **tokbrief** (`brief.tok`): llms.txt / AGENTS.md brief for a
+  repo inside a token budget, deterministic, stdout by default,
+  never overwrites an existing brief without `--force`.
+  `./tokbrief . --budget 1200`
 
 ## MCP server (for AIs)
 
 [mcp/tok_mcp_server.py](mcp/tok_mcp_server.py) — stdio JSON-RPC,
-Python stdlib only. Tools: `tokpack`, `tokindex`, `tokdigest`,
+Python stdlib only. Tools: `tokpack`, `tokindex`, `tokdigest`, `tokpatch`
+(dry-run unless apply=true), `tokproof`, `tokbrief`,
 `tok_compile` (Tok → RISC-V/x86-64 assembly), `tok_run` (compile +
 run natively; executes code, not a sandbox), `tok_reference`
 (Tok-for-AI book slices on demand). Config snippets for Claude
@@ -41,6 +55,8 @@ python3 mcp/tests/test_mcp.py
 ## Docs
 
 - [README.md](README.md), [tokpack.md](tokpack.md),
-  [tokindex.md](tokindex.md), [tokdigest.md](tokdigest.md)
+  [tokindex.md](tokindex.md), [tokdigest.md](tokdigest.md),
+  [tokpatch.md](tokpatch.md), [tokproof.md](tokproof.md),
+  [tokbrief.md](tokbrief.md)
 - Tok language: https://github.com/Erinsahootie/tok-lang
   (read book/Tok-for-AI.md before writing Tok)

@@ -2,7 +2,7 @@
 # Not submitted. Smithery runs stdio servers from the repo;
 # the Tok tool binaries must be built (./build.sh, needs the
 # sibling tok-lang checkout) before the server can answer
-# tokpack/tokindex/tokdigest calls — the server auto-builds
+# tok tool calls — the server auto-builds
 # once if they are missing and tok-lang is present.
 startCommand:
   type: stdio

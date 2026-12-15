@@ -104,6 +104,8 @@ with tempfile.TemporaryDirectory() as td:
     r = c.request("tools/list")
     names = [t["name"] for t in r["result"]["tools"]]
     check("tools-list", names == ["tokpack", "tokindex", "tokdigest",
+                                  "tokpatch", "tokproof", "tokbrief",
+                                  "tokdiag",
                                   "tok_compile", "tok_run", "tok_reference"],
           str(names))
     check("tools-have-schemas",
@@ -154,6 +156,68 @@ with tempfile.TemporaryDirectory() as td:
     check("tokdigest-text", not res["isError"] and "fatal: boom" in text)
     res, text = c.text("tokdigest", {"text": "x", "path": str(log)})
     check("tokdigest-both-rejected", res["isError"])
+
+    # tokpatch: dry-run default, apply, drift refusal
+    patchwork = td / "patchwork"; patchwork.mkdir()
+    (patchwork / "a.txt").write_text("one\ntwo\n")
+    patch = "@file a.txt\n@find\ntwo\n@replace\nTWO\n@end\n"
+    res, text = c.text("tokpatch", {"patch": patch, "root": str(patchwork)})
+    check("tokpatch-dry-run-default", not res["isError"]
+          and "check ok:" in text
+          and (patchwork / "a.txt").read_text() == "one\ntwo\n", text[:300])
+    res, text = c.text("tokpatch", {"patch": patch, "root": str(patchwork),
+                                    "apply": True})
+    check("tokpatch-apply", not res["isError"] and "saved=" in text
+          and (patchwork / "a.txt").read_text() == "one\nTWO\n", text[:300])
+    res, text = c.text("tokpatch", {"patch": patch, "root": str(patchwork),
+                                    "apply": True})
+    check("tokpatch-drift-iserror", res["isError"]
+          and "anchor-missing" in text
+          and (patchwork / "a.txt").read_text() == "one\nTWO\n", text[:300])
+
+    # tokproof: pass receipt, fail receipt mirrors exit
+    res, text = c.text("tokproof", {"command": ["sh", "-c",
+                                    "echo '7 passed, 0 failed'"],
+                                    "root": str(repo)})
+    receipt = res["structuredContent"].get("receipt", {})
+    check("tokproof-pass", not res["isError"]
+          and receipt.get("result") == "pass" and receipt.get("passed") == 7
+          and str(receipt.get("tree_hash", "")).startswith("fnv1a64:"),
+          text[:300])
+    res, text = c.text("tokproof", {"command": ["sh", "-c",
+                                    "echo 'error: mcp boom'; exit 4"],
+                                    "root": str(repo)})
+    receipt = res["structuredContent"].get("receipt", {})
+    check("tokproof-fail", res["isError"]
+          and res["structuredContent"]["exit_code"] == 4
+          and receipt.get("first_error") == "error: mcp boom", text[:300])
+    res, text = c.text("tokproof", {"command": "echo hi", "root": str(repo)})
+    check("tokproof-bad-command", res["isError"])
+
+    # tokbrief: stdout brief, budget, write protection
+    res, text = c.text("tokbrief", {"dir": str(repo), "budget": 600})
+    check("tokbrief-llms", not res["isError"] and text.startswith("# ")
+          and "Build / test" in text and not (repo / "llms.txt").exists(),
+          text[:300])
+    res, text = c.text("tokbrief", {"dir": str(repo), "format": "agents"})
+    check("tokbrief-agents", not res["isError"] and "Working here" in text,
+          text[:300])
+    (repo / "llms.txt").write_text("mine\n")
+    res, text = c.text("tokbrief", {"dir": str(repo), "write": True})
+    check("tokbrief-write-protected", res["isError"]
+          and (repo / "llms.txt").read_text() == "mine\n", text[:300])
+    res, text = c.text("tokbrief", {"dir": str(repo), "write": True,
+                                    "force": True})
+    check("tokbrief-write-force", not res["isError"]
+          and (repo / "llms.txt").read_text().startswith("# "), text[:300])
+
+
+    # tokdiag
+    log = repo / "build.log"
+    log.write_text("tokc: a.tok: line 2: bad thing\nnoise\n")
+    res, text = c.text("tokdiag", {"log": str(log)})
+    check("tokdiag-json", not res["isError"] and '"count":1' in text
+          and '"line":2' in text, text[:300])
 
     # tok_compile both targets + error
     src = 'fn main() !io {\n  print("hello from tok\\n")\n}\n'

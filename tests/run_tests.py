@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Integration tests for tokpack / tokindex / tokdigest.
+"""Integration tests for the seven Tok AI tools.
 
-Builds all three with tokc.py into a temp dir, creates synthetic
+Builds all seven with tokc.py into a temp dir, creates synthetic
 fixtures, and asserts behaviour. Exit 0 iff all checks pass.
 """
 import os, subprocess, sys, tempfile, pathlib
@@ -26,7 +26,9 @@ def run(cmd, inp=None):
 with tempfile.TemporaryDirectory() as td:
     td = pathlib.Path(td)
     bins = {}
-    for t, out in [("pack", "tokpack"), ("index", "tokindex"), ("digest", "tokdigest")]:
+    for t, out in [("pack", "tokpack"), ("index", "tokindex"), ("digest", "tokdigest"),
+         ("patch", "tokpatch"), ("proof", "tokproof"), ("brief", "tokbrief"),
+         ("diag", "tokdiag")]:
         r = run([sys.executable, str(TOK / "tokc.py"), str(ROOT / f"{t}.tok"),
                  "--target", "x86_64", "--elf", "-o", str(td / f"{out}.elf")])
         check(f"build-{out}", r.returncode == 0, r.stderr[-300:])
@@ -113,6 +115,149 @@ with tempfile.TemporaryDirectory() as td:
     check("digest-stdin", r2.returncode == 0 and "lines in: 20000" in r2.stdout)
     r = run([bins["tokdigest"], str(td / "nope.log")])
     check("digest-missing-exit1", r.returncode == 1)
+
+    # --- tokpatch ---
+    import hashlib, json as _json
+    def tree_hash(d):
+        h = hashlib.sha256()
+        for f in sorted(pathlib.Path(d).rglob("*")):
+            if f.is_file():
+                h.update(str(f.relative_to(d)).encode()); h.update(f.read_bytes())
+        return h.hexdigest()
+    work = td / "patchwork"; (work / "src").mkdir(parents=True)
+    (work / "src" / "a.txt").write_text("one\ntwo\nthree\n")
+    (work / "b.txt").write_text("alpha\nbeta\n")
+    patch = ("@file src/a.txt\n@find\ntwo\n@replace\nTWO\n@end\n"
+             "@file b.txt\n@insert-after\nalpha\n@with\ninserted\n@end\n"
+             "@file b.txt\n@delete\nbeta\n@end\n"
+             "@create new/c.txt\nfresh\n@end\n")
+    before = tree_hash(work)
+    r = run([bins["tokpatch"], "--check", "--root", str(work)], inp=patch)
+    check("patch-check-ok", r.returncode == 0 and "check ok:" in r.stdout
+          and "saved=" in r.stdout, r.stdout + r.stderr)
+    check("patch-dry-run-writes-nothing", tree_hash(work) == before
+          and not (work / "new").exists())
+    r = run([bins["tokpatch"], "--root", str(work)], inp=patch)
+    check("patch-apply-multifile", r.returncode == 0 and "ok: 3 files, 4 hunks" in r.stdout,
+          r.stdout + r.stderr)
+    check("patch-apply-contents",
+          (work / "src/a.txt").read_text() == "one\nTWO\nthree\n"
+          and (work / "b.txt").read_text() == "alpha\ninserted\n"
+          and (work / "new/c.txt").read_text() == "fresh\n")
+    # drift refusal leaves tree byte-identical
+    before = tree_hash(work)
+    drift = "@file src/a.txt\n@find\nTWO changed elsewhere\n@replace\nx\n@end\n"
+    r = run([bins["tokpatch"], "--root", str(work)], inp=drift)
+    check("patch-drift-refused", r.returncode == 1 and "refuse: anchor-missing" in r.stderr,
+          r.stdout + r.stderr)
+    check("patch-drift-untouched", tree_hash(work) == before)
+    # ambiguous anchor
+    (work / "dup.txt").write_text("same\nsame\n")
+    before = tree_hash(work)
+    amb = "@file dup.txt\n@find\nsame\n@replace\nother\n@end\n"
+    r = run([bins["tokpatch"], "--root", str(work)], inp=amb)
+    check("patch-ambiguous-refused", r.returncode == 1
+          and "refuse: anchor-ambiguous" in r.stderr, r.stdout + r.stderr)
+    check("patch-ambiguous-untouched", tree_hash(work) == before)
+    # create-existing + bad path
+    r = run([bins["tokpatch"], "--root", str(work)],
+            inp="@create b.txt\nnope\n@end\n")
+    check("patch-create-exists-refused", r.returncode == 1
+          and "file-exists" in r.stderr, r.stderr)
+    r = run([bins["tokpatch"], "--root", str(work)],
+            inp="@file ../escape.txt\n@find\nx\n@replace\ny\n@end\n")
+    check("patch-bad-path-refused", r.returncode == 1 and "bad-path" in r.stderr, r.stderr)
+
+    # --- tokproof ---
+    proof_root = td / "proofwork"; proof_root.mkdir()
+    (proof_root / "code.txt").write_text("v1\n")
+    r = run([bins["tokproof"], "--json", "--root", str(proof_root), "--",
+             "sh", "-c", "echo '12 passed, 0 failed'"])
+    ok = r.returncode == 0
+    try:
+        receipt = _json.loads(r.stdout)
+    except Exception:
+        receipt = {}
+    check("proof-pass-json", ok and receipt.get("result") == "pass"
+          and receipt.get("passed") == 12 and receipt.get("failed") == 0
+          and str(receipt.get("tree_hash", "")).startswith("fnv1a64:"), r.stdout + r.stderr)
+    hash1 = receipt.get("tree_hash")
+    noisy = ("for i in $(seq 1 50); do echo noise $i; done; "
+             "echo 'error: first boom' >&2; echo 'error: first boom'; "
+             "echo 'panic: second thing'; echo '3 passed, 2 failed'; exit 3")
+    r = run([bins["tokproof"], "--root", str(proof_root), "--", "sh", "-c", noisy])
+    check("proof-fail-mirrors-exit", r.returncode == 3, f"rc={r.returncode} {r.stdout}")
+    check("proof-fail-receipt", "result: FAIL" in r.stdout
+          and "counts: passed=3 failed=2" in r.stdout
+          and "first_error: error: first boom" in r.stdout
+          and "distinct_errors=2" in r.stdout, r.stdout)
+    (proof_root / "code.txt").write_text("v2 changed\n")
+    r = run([bins["tokproof"], "--json", "--root", str(proof_root), "--", "true"])
+    receipt2 = _json.loads(r.stdout)
+    check("proof-hash-changes", receipt2.get("tree_hash") not in (None, hash1),
+          f"{hash1} -> {receipt2.get('tree_hash')}")
+    r = run([bins["tokproof"], "--root", str(proof_root)])
+    check("proof-usage-exit2", r.returncode == 2)
+
+    # --- tokbrief ---
+    def token_est(text):
+        n = i = 0
+        while i < len(text):
+            c = text[i]
+            if c.isalnum() or c == "_":
+                n += 1
+                while i < len(text) and (text[i].isalnum() or text[i] == "_"):
+                    i += 1
+            elif c in " \t\n\r":
+                i += 1
+            else:
+                n += 1; i += 1
+        return n
+    for label, target in [("tok-tools", ROOT), ("tok-lang", TOK)]:
+        r1 = run([bins["tokbrief"], str(target), "--budget", "600"])
+        r2 = run([bins["tokbrief"], str(target), "--budget", "600"])
+        check(f"brief-{label}-exit", r1.returncode == 0, r1.stderr)
+        check(f"brief-{label}-budget", token_est(r1.stdout) <= 600,
+              f"est={token_est(r1.stdout)}")
+        check(f"brief-{label}-deterministic", r1.stdout == r2.stdout)
+        check(f"brief-{label}-content", r1.stdout.startswith("# ")
+              and "Build / test" in r1.stdout, r1.stdout[:300])
+    brief_fix = td / "briefwork"; brief_fix.mkdir()
+    (brief_fix / "README.md").write_text("# Demo\nA demo repo.\n")
+    (brief_fix / "main.py").write_text("def main():\n    pass\n")
+    r = run([bins["tokbrief"], str(brief_fix)])
+    check("brief-stdout-writes-nothing", r.returncode == 0
+          and not (brief_fix / "llms.txt").exists(), r.stdout + r.stderr)
+    (brief_fix / "llms.txt").write_text("mine, keep\n")
+    r = run([bins["tokbrief"], str(brief_fix), "--write"])
+    check("brief-existing-protected", r.returncode == 1
+          and (brief_fix / "llms.txt").read_text() == "mine, keep\n",
+          r.stdout + r.stderr)
+    r = run([bins["tokbrief"], str(brief_fix), "--write", "--force"])
+    check("brief-force-writes", r.returncode == 0
+          and (brief_fix / "llms.txt").read_text().startswith("# "), r.stdout + r.stderr)
+    r = run([bins["tokbrief"], str(brief_fix), "--format", "agents"])
+    check("brief-agents-format", r.returncode == 0 and "Working here" in r.stdout,
+          r.stdout[:300])
+
+    # --- tokdiag ---
+    import json as _json
+    log = td / "build.log"
+    log.write_text('noise\ntokc: hello.tok: line 3: unknown name "x"\n'
+                   'trap: index out of bounds\n268 passed, 0 failed\n'
+                   'FAIL thing\n')
+    r = run([bins["tokdiag"], str(log)])
+    try:
+        d = _json.loads(r.stdout)
+    except Exception:
+        d = {}
+    check("diag-json", r.returncode == 0 and d.get("count") == 3
+          and d["diags"][0] == {"kind": "compile", "file": "hello.tok",
+                                "line": 3, "msg": 'unknown name "x"'}
+          and d["diags"][1]["kind"] == "trap", r.stdout[:300])
+    r = run([bins["tokdiag"], str(td / "missing.log")])
+    check("diag-missing-file", r.returncode == 1, f"rc={r.returncode}")
+
 
 print(f"\n{checks - len(fails)}/{checks} checks passed")
 sys.exit(1 if fails else 0)

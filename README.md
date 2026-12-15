@@ -1,6 +1,6 @@
 # tok-tools — AI tools written in Tok
 
-Three tools an AI reaches for daily, written in
+Seven tools an AI reaches for daily, written in
 [Tok](../tok-lang) itself: few tokens, no undefined behaviour,
 effects in signatures, predictable assembly. MIT licence.
 
@@ -9,12 +9,18 @@ effects in signatures, predictable assembly. MIT licence.
 | **tokpack** | `pack.tok` | Context packer: highest-value slices of a repo under a token budget |
 | **tokindex** | `index.tok` | Codebase indexer: definitions, references, callers, blast radius |
 | **tokdigest** | `digest.tok` | Log digester: collapse repeats, keep every distinct error |
+| **tokpatch** | `patch.tok` | Anchored patcher: tiny exact-anchor edits, all-or-nothing |
+| **tokproof** | `proof.tok` | Proof receipt: run a command, get counts/first error/tree hash |
+| **tokbrief** | `brief.tok` | Repo brief: llms.txt / AGENTS.md inside a token budget |
+| **tokdiag** | `diag.tok` | Diagnostics: compiler/test log -> tiny structured JSON |
 
 Per-tool docs: [tokpack](tokpack.md) · [tokindex](tokindex.md) ·
-[tokdigest](tokdigest.md).
+[tokdigest](tokdigest.md) · [tokpatch](tokpatch.md) ·
+[tokproof](tokproof.md) · [tokbrief](tokbrief.md) ·
+[tokdiag](tokdiag.md).
 
 **For other AIs:** an MCP server in [`mcp/`](mcp/README.md)
-exposes all three tools plus `tok_compile`, `tok_run`, and
+exposes all seven tools plus `tok_compile`, `tok_run`, and
 `tok_reference` to any MCP-capable client (Claude Code, Cursor,
 …). Python stdlib only, zero install. AI readers: start with
 [llms.txt](llms.txt) / [AGENTS.md](AGENTS.md).
@@ -25,23 +31,25 @@ Needs `../tok-lang` beside this repo (override with `TOK_LANG=`),
 Python 3, and clang.
 
 ```sh
-./build.sh              # tokc.py compiles all three
-./build.sh --selfhost   # self-hosted Tok compiler compiles all three
-./tokpack --selftest && ./tokindex --selftest && ./tokdigest --selftest
-python3 tests/run_tests.py   # 26 integration checks
+./build.sh              # tokc.py compiles all seven
+./build.sh --selfhost   # self-hosted Tok compiler compiles all seven
+for t in tokpack tokindex tokdigest tokpatch tokproof tokbrief tokdiag; do ./$t --selftest; done
+python3 tests/run_tests.py   # integration checks
+python3 mcp/tests/test_mcp.py  # MCP protocol checks
 ```
 
-Binaries are x86-64 Linux, ~35–55 KB. Directory walking reaches
+Binaries are x86-64 Linux, ~35–90 KB. Directory walking reaches
 libc (`opendir`/`readdir`/`lstat`) through Tok's `extern fn` —
 no language extension was needed, so tok-lang and its bootstrap
 fixpoint are untouched. Pointers cross as `i64` + `addr()`; a
 `[]u8` parameter would cross as (ptr, len) and shift C arguments.
 
-Tok has no imports, so the shared core (walking, string helpers,
-sorting) is duplicated in `pack.tok` and `index.tok`; `digest.tok`
-carries a smaller subset. That is the honest current reality.
+The tools predate Tok modules (`use`), so the shared core (walking, string helpers,
+sorting) is duplicated in `pack.tok`, `index.tok`, `proof.tok` and
+`brief.tok`; `digest.tok` and `patch.tok` carry smaller subsets.
+That is the honest current reality.
 
-## Proof (measured in the sandbox, 2026-12-13)
+## Proof (measured in the sandbox, 2026-12-13 / 2026-12-15)
 
 - **tokpack** on risky's crates, query `pmp page table walk smepmp`,
   budget 4000: used 3987 tokens of a 747,362-token repo (<1%,
@@ -57,16 +65,32 @@ carries a smaller subset. That is the honest current reality.
 - **tokdigest** on a synthetic 50,000-line log with 10 planted
   distinct errors: 340 lines out, all 10 planted errors present,
   0.95 s. Also reads stdin.
+- **tokpatch**: multi-file anchored patch (replace / insert-after /
+  insert-before / delete / create) verified in memory before any
+  write; drifted or ambiguous anchors refuse the whole patch with
+  the tree byte-identical (tested); report includes tokens saved
+  vs rewriting the files.
+- **tokproof**: receipt for a wrapped command — exit, duration,
+  parsed passed/failed counts, first distinct error, FNV-1a tree
+  hash; exit mirrors the command, JSON mode for machines.
+- **tokbrief**: llms.txt/AGENTS.md brief inside a token budget
+  (default 1200), deterministic, stdout by default and refuses to
+  overwrite an existing brief without `--force`.
 
 ## Shared limits
 
-- Text files only (extension whitelist + binary sniff), files
-  over 2 MiB skipped by pack/index (`--max-file-bytes` on pack),
-  symlinks not followed, `.git`/`target`/`build`/`node_modules`
-  and friends skipped, root `.gitignore` honoured basically
-  (simple patterns and one `*`; no negation, no nested files).
+- Walking tools (pack/index/brief) read text files only (extension
+  whitelist + binary sniff), files over 2 MiB skipped by pack/index
+  (`--max-file-bytes` on pack); tokproof's tree hash includes all
+  regular files. Symlinks not followed (except a symlinked root for
+  tokproof), `.git`/`target`/`build`/`node_modules` and friends
+  skipped, root `.gitignore` honoured basically (simple patterns
+  and one `*`; no negation, no nested files).
 - Heuristic parsing, not compiler front-ends: see per-tool docs
   for false-positive/negative shapes.
 - Caps are fixed arenas: 60k files, 262k chunks/symbols, 1M
-  references, 600k log lines, 16 MiB stdin. Beyond a cap the
-  tool truncates/skips and says so where it can.
+  references, 600k log lines, 16 MiB stdin/patch/output capture,
+  1024 patch hunks. Beyond a cap the tool truncates/skips/refuses
+  and says so where it can. tokpatch/tokproof/tokbrief write or
+  execute only as documented per tool — read tokpatch.md,
+  tokproof.md, tokbrief.md before wiring them into an agent.

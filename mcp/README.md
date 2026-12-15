@@ -13,6 +13,9 @@ Written with the Python standard library only: no SDK, no
 | `tokpack` | Pack a repo's highest-value slices under a token budget | Read 1% of a repo, get the part that answers the question (~187× measured) |
 | `tokindex` | def / refs / callers / blast radius / stats | Know what a change breaks without grepping |
 | `tokdigest` | Collapse a log, keep every distinct error | 50,000 lines → the story, no unique error dropped |
+| `tokpatch` | Anchored patch, verified all-or-nothing (dry-run default) | Edit without rewriting whole files; drift refuses safely |
+| `tokproof` | Run a command, tiny proof receipt + tree hash | Cite counts/hash instead of asserting tests pass |
+| `tokbrief` | llms.txt / AGENTS.md brief inside a token budget | Onboard the next AI without reading the repo |
 | `tok_compile` | Tok source → RISC-V or x86-64 assembly | See exactly what Tok code becomes |
 | `tok_run` | Compile + run Tok natively, timeout, exit code | Verify Tok code instead of asserting it works |
 | `tok_reference` | Slice of the Tok-for-AI book by topic | Learn Tok on demand; the DO NOT EMIT list is load-bearing |
@@ -24,8 +27,8 @@ Needs Python 3, `clang`, and sibling checkouts:
 ```sh
 git clone https://github.com/Erinsahootie/tok-lang
 git clone https://github.com/Erinsahootie/tok-tools
-cd tok-tools && ./build.sh        # builds tokpack/tokindex/tokdigest
-python3 mcp/tests/test_mcp.py     # 31 protocol/tool checks
+cd tok-tools && ./build.sh        # builds all seven Tok tools
+python3 mcp/tests/test_mcp.py     # protocol/tool checks
 ```
 
 The server finds the tool binaries in `tok-tools/` and the
@@ -68,14 +71,19 @@ refused.
 ## Security — read this
 
 - Local stdio server: whoever launches it already has local access.
-- `tokpack` / `tokindex` / `tokdigest` read files under the
-  directories passed to them. Use `TOK_MCP_ROOTS` to fence them.
-- **`tok_run` executes arbitrary code.** Tok has `extern fn` C
-  interop, so submitted source is a native program. It runs in a
-  temp dir with a timeout (default 5 s, max 30 s) and a trimmed
-  environment, but it is **not a sandbox** and network access is
-  **not blocked**. Only expose it to clients/models you trust with
-  code execution — the same trust as a shell tool.
+- `tokpack` / `tokindex` / `tokdigest` / `tokbrief` read files
+  under the directories passed to them. Use `TOK_MCP_ROOTS`.
+- **`tokpatch` writes** under its root, but only with
+  `apply=true`; the default is a dry-run check that writes nothing.
+  `tokbrief` writes only with `write=true` and refuses to overwrite
+  an existing brief without `force=true`.
+- **`tokproof` and `tok_run` execute arbitrary code/commands.**
+  Tok has `extern fn` C interop, so submitted source is a native
+  program. `tok_run` runs in a temp dir with a timeout (default
+  5 s, max 30 s) and a trimmed environment; `tokproof` runs the
+  command as given. Neither is a sandbox and network access is
+  **not blocked**. Only expose them to clients/models you trust
+  with code execution — the same trust as a shell tool.
 
 ## Protocol notes
 

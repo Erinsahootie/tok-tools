@@ -164,13 +164,29 @@ fn glob_match(pat:[]u8, a:[]u8) -> bool {
   if len(a) < len(pre) + len(suf) { ret false }
   ret starts_ci(a, pre) && ends_ci(a, suf)
 }
+// Pattern matches a whole path component (or leading dir), not a
+// substring: gitignore "tokpatch" must not hide "tokpatch.md".
+fn pat_in_path(path:[]u8, pat:[]u8) -> bool {
+  if len(pat) == 0 || len(pat) > len(path) { ret false }
+  i := 0
+  for i + len(pat) <= len(path) {
+    if eq(sub(path, i, i + len(pat)), pat) {
+      before_ok := i == 0 || path[i - 1] == '/'
+      after := i + len(pat)
+      after_ok := after == len(path) || path[after] == '/'
+      if before_ok && after_ok { ret true }
+    }
+    i += 1
+  }
+  ret false
+}
 fn ignored(path:[]u8) -> bool {
   b := basename(path)
   for i in 0..g_nig {
     pat := sub(g_ig_pool, g_ig_off[i], g_ig_off[i] + g_ig_len[i])
     if glob_match(pat, b) { ret true }
     if glob_match(pat, path) { ret true }
-    if contains_ci(path, pat) && len(pat) > 2 { ret true }
+    if pat_in_path(path, pat) { ret true }
   }
   ret false
 }
