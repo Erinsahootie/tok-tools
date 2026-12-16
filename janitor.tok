@@ -4,6 +4,13 @@
 // top extensions in a tiny structured report, instead of pages
 // of du/find output. NEVER deletes or writes anything.
 // Symlinks are not followed; hardlinks count once per link.
+// Topmost special dirs (.git/target/node_modules/cache) are
+// summarised by default: sum_tree() still lstats every file so
+// totals/counts/special/top-dirs stay exact (apparent st_size,
+// as before), but skips per-file extension/top-file bookkeeping
+// and per-dir listing inside them, reusing one path buffer.
+// Top files/extensions then exclude special internals; the
+// report says so. --full restores the legacy full-detail walk.
 // Directory walking reaches libc through extern fn (same surface
 // as tokpack: opendir/readdir/lstat/memcpy), so the Windows shim
 // and the macOS offset patch in packaging apply unchanged.
@@ -48,6 +55,13 @@ g_special_bytes := alloc(i64, 5)
 g_special_dirs := alloc(i64, 5)
 g_json := false
 g_quiet := false
+g_full := false
+g_summarised_dirs := 0
+g_summarised_files := 0
+// Reusable path buffer for sum_tree: append name, recurse,
+// truncate. 16 KiB > PATH_MAX, so any path the kernel would
+// accept fits; longer is unreadable, as opendir would fail.
+g_path := alloc(u8, 16384)
 g_next_progress := 20000
 
 fn eq(a:[]u8, b:[]u8) -> bool {
@@ -69,6 +83,17 @@ fn pool_copy(pool:[]u8, used:i64, a:[]u8) -> i64 {
   ret used
 }
 fn stat_field(st:[]u8, off:i64, bytes:i64) -> i64 {
+  // unrolled little-endian reads (hot: twice per file)
+  if bytes == 4 {
+    ret i64(st[off]) + i64(st[off + 1]) * 256 +
+      i64(st[off + 2]) * 65536 + i64(st[off + 3]) * 16777216
+  }
+  if bytes == 8 {
+    ret i64(st[off]) + i64(st[off + 1]) * 256 +
+      i64(st[off + 2]) * 65536 + i64(st[off + 3]) * 16777216 +
+      i64(st[off + 4]) * 4294967296 + i64(st[off + 5]) * 1099511627776 +
+      i64(st[off + 6]) * 281474976710656 + i64(st[off + 7]) * 72057594037927936
+  }
   v := 0
   mult := 1
   for i in 0..bytes {
@@ -172,6 +197,125 @@ fn progress() !io {
   eprint(" dirs\n")
   g_next_progress += 20000
 }
+// Summarised subtree walk: g_path[0..dir_len] is this dir,
+// NUL-terminated. Every regular file/symlink/other is still
+// lstat'd and its st_size summed, and file/dir/symlink/
+// unreadable counts match the full walk exactly; what is
+// skipped is only bookkeeping the report does not show for
+// special internals (add_dir listing, extensions, top files,
+// category checks) plus per-entry path alloc/copy (one buffer,
+// append/truncate). Dirs are recognised from dirent d_type
+// (namebuf[0]: offset 18 Linux/Windows shim, 20 after the macOS
+// patch, so the copy always starts at d_type) and need no
+// lstat — their st_size was never counted. DT_UNKNOWN (0) and
+// every non-dir still go through lstat and mode classification,
+// so filesystems without d_type stay exact.
+fn sum_tree(dir_len:i64, depth:i64) -> i64 !io {
+  if depth > 64 {
+    g_unreadable += 1
+    ret 0
+  }
+  mark := arena_mark()
+  d := opendir(addr(g_path))
+  if d == 0 {
+    g_unreadable += 1
+    arena_reset(mark)
+    ret 0
+  }
+  total := 0
+  namebuf := alloc(u8, 512)
+  // NOTE: keep the exact spellings `e + 18, ncopy`,
+  // `reclen - 18`, `stat_field(st, 24, 4)`, `stat_field(st,
+  // 48, 8)` — tok-lang packaging sed-patches them to macOS
+  // offsets; renaming st would silently break that build.
+  st := alloc(u8, 256)
+  for true {
+    e := readdir(d)
+    if e == 0 { break }
+    memcpy(addr(namebuf), e + 16, 2)
+    reclen := i64(namebuf[0]) + i64(namebuf[1]) * 256
+    ncopy := reclen - 18
+    if ncopy > 256 { ncopy = 256 }
+    if ncopy < 2 { continue }
+    memcpy(addr(namebuf), e + 18, ncopy)
+    namebuf[ncopy] = 0
+    pos := dir_len
+    if pos > 0 && g_path[pos - 1] != '/' {
+      g_path[pos] = '/'
+      pos += 1
+    }
+    if pos + 256 >= len(g_path) {
+      g_path[dir_len] = 0
+      g_unreadable += 1
+      continue
+    }
+    // one pass: copy name into the path buffer, find its end
+    nl := 0
+    for nl < 255 && namebuf[1 + nl] != 0 {
+      g_path[pos + nl] = namebuf[1 + nl]
+      nl += 1
+    }
+    if nl == 1 && g_path[pos] == '.' { g_path[dir_len] = 0; continue }
+    if nl == 2 && g_path[pos] == '.' && g_path[pos + 1] == '.' {
+      g_path[dir_len] = 0
+      continue
+    }
+    child_len := pos + nl
+    g_path[child_len] = 0
+    if namebuf[0] == 4 {
+      // DT_DIR: recurse without lstat.
+      g_total_dirs += 1
+      total += sum_tree(child_len, depth + 1)
+    } else if lstat(addr(g_path), addr(st)) != 0 {
+      g_unreadable += 1
+    } else {
+      mode := stat_field(st, 24, 4)
+      ftype := (mode % 65536) / 4096
+      size := stat_field(st, 48, 8)
+      if ftype == 4 {
+        g_total_dirs += 1
+        total += sum_tree(child_len, depth + 1)
+      } else if ftype == 8 {
+        g_total_files += 1
+        g_summarised_files += 1
+        g_total_bytes += size
+        total += size
+        if g_total_files >= g_next_progress { progress() }
+      } else if ftype == 10 {
+        g_symlinks += 1
+        g_total_bytes += size
+        total += size
+      } else {
+        g_total_bytes += size
+        total += size
+      }
+    }
+    g_path[dir_len] = 0
+  }
+  closedir(d)
+  arena_reset(mark)
+  ret total
+}
+// Topmost special dir, summarised: listed in top dirs with
+// exact bytes/files like the full walk, internals summed only.
+fn walk_special(dir:[]u8, depth:i64, cat:i64, is_root:bool) -> i64 !io {
+  idx := add_dir(dir, cat, is_root, false)
+  files_before := g_total_files
+  g_summarised_dirs += 1
+  if len(dir) >= len(g_path) {
+    g_unreadable += 1
+    if idx >= 0 { g_d_bytes[idx] = 0 }
+    ret 0
+  }
+  for i in 0..len(dir) { g_path[i] = dir[i] }
+  g_path[len(dir)] = 0
+  total := sum_tree(len(dir), depth)
+  if idx >= 0 {
+    g_d_bytes[idx] = total
+    g_d_files[idx] = g_total_files - files_before
+  }
+  ret total
+}
 // Returns subtree bytes; file/dir counts accumulate in globals.
 // parent_special: an ancestor is a .git/target/... dir, so this
 // dir is totalled but not listed as a top dir. The topmost
@@ -231,7 +375,12 @@ fn walk(dir:[]u8, depth:i64, cat:i64, parent_special:bool, is_root:bool) -> i64 
     if ftype == 4 {
       g_total_dirs += 1
       ccat := category(name)
-      sub_bytes := walk(cpath, depth + 1, ccat, parent_special || cat > 0, false)
+      sub_bytes := 0
+      if ccat > 0 && !parent_special && cat == 0 && !g_full {
+        sub_bytes = walk_special(cpath, depth + 1, ccat, false)
+      } else {
+        sub_bytes = walk(cpath, depth + 1, ccat, parent_special || cat > 0, false)
+      }
       total += sub_bytes
       if ccat > 0 && !parent_special && cat == 0 {
         g_special_bytes[ccat] += sub_bytes
@@ -345,11 +494,13 @@ fn json_str(s:[]u8) !io {
   print("\"")
 }
 fn usage() !io {
-  eprint("usage: tokjanitor [DIR...] [--top N] [--budget N] [--json] [--quiet]\n")
+  eprint("usage: tokjanitor [DIR...] [--top N] [--budget N] [--json] [--quiet] [--full]\n")
   eprint("       tokjanitor --selftest | --help | --version\n")
   eprint("Read-only disk/cache survey: totals, biggest dirs/files,\n")
   eprint(".git/target/node_modules/cache sizes, top extensions.\n")
   eprint("Never deletes. Default DIR is '.'; --budget approx tokens.\n")
+  eprint("Special dirs summarised (totals exact; top files/extensions\n")
+  eprint("skip their internals); --full walks them in full detail.\n")
   eprint("Progress to stderr every 20k files; --quiet suppresses it.\n")
 }
 fn parse_i64(a:[]u8) -> i64 {
@@ -395,6 +546,7 @@ fn main() -> i64 !io {
     else if eq(a, "--selftest") { ret selftest() }
     else if eq(a, "--json") { g_json = true; i += 1 }
     else if eq(a, "--quiet") { g_quiet = true; i += 1 }
+    else if eq(a, "--full") { g_full = true; i += 1 }
     else if eq(a, "--top") {
       if i + 1 >= nargs() { usage(); ret 2 }
       g_top_cap = parse_i64(arg(i + 1))
@@ -457,7 +609,11 @@ fn main() -> i64 !io {
     } else if ftype == 4 {
       g_total_dirs += 1
       rcat := category(basename(rpath))
-      root_bytes[r] = walk(rpath, 0, rcat, false, true)
+      if rcat > 0 && !g_full {
+        root_bytes[r] = walk_special(rpath, 0, rcat, true)
+      } else {
+        root_bytes[r] = walk(rpath, 0, rcat, false, true)
+      }
       if rcat > 0 {
         g_special_bytes[rcat] += root_bytes[r]
         g_special_dirs[rcat] += 1
@@ -498,6 +654,10 @@ fn main() -> i64 !io {
     print(",\"dirs\":"); print(g_total_dirs)
     print(",\"symlinks\":"); print(g_symlinks)
     print(",\"unreadable\":"); print(g_unreadable)
+    print(",\"full\":")
+    if g_full { print("true") } else { print("false") }
+    print(",\"summarised_special_dirs\":"); print(g_summarised_dirs)
+    print(",\"summarised_files\":"); print(g_summarised_files)
     print(",\"special\":{")
     for c in 1..5 {
       if c > 1 { print(",") }
@@ -589,6 +749,11 @@ fn main() -> i64 !io {
     print("("); print(g_e_count[idx]); print(")")
   }
   print("\n")
+  if g_summarised_dirs > 0 {
+    print("note: "); print(g_summarised_dirs)
+    print(" special dir(s) summarised ("); print(g_summarised_files)
+    print(" files): totals exact; top files/extensions skip special internals (--full for detail)\n")
+  }
   print("note: symlinks not followed; hardlinks counted per link; sizes are file bytes, not disk blocks\n")
   ret 0
 }

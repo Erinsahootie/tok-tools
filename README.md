@@ -8,7 +8,7 @@ effects in signatures, predictable assembly. MIT licence.
 |---|---|---|
 | **tokpack** | `pack.tok` | Context packer: highest-value slices of a repo under a token budget |
 | **tokindex** | `index.tok` | Codebase indexer: definitions, references, callers, blast radius |
-| **tokdigest** | `digest.tok` | Log digester: collapse repeats, keep every distinct error |
+| **tokdigest** | `digest.tok` | Log digester: cluster repeats to one exemplar + count, keep every distinct error pattern |
 | **tokpatch** | `patch.tok` | Anchored patcher: tiny exact-anchor edits, all-or-nothing |
 | **tokproof** | `proof.tok` | Proof receipt: run a command, get counts/first error/tree hash |
 | **tokbrief** | `brief.tok` | Repo brief: llms.txt / AGENTS.md inside a token budget |
@@ -67,9 +67,10 @@ That is the honest current reality.
   symbols, 70,740 references in ~0.35 s; `blast step` lists its
   callers (`run`, the chain tests, …). On tok-lang: 367 symbols,
   5,942 references.
-- **tokdigest** on a synthetic 50,000-line log with 10 planted
-  distinct errors: 340 lines out, all 10 planted errors present,
-  0.95 s. Also reads stdin.
+- **tokdigest** on a synthetic cargo-style log (16,067 lines,
+  2,000 repeated warnings + errors): 41 lines out, ~763 tokens
+  vs ~154,529 for the previous digest, every distinct error
+  pattern and unique error present. Also reads stdin.
 - **tokpatch**: multi-file anchored patch (replace / insert-after /
   insert-before / delete / create) verified in memory before any
   write; drifted or ambiguous anchors refuse the whole patch with
@@ -82,9 +83,19 @@ That is the honest current reality.
   (default 1200), deterministic, stdout by default and refuses to
   overwrite an existing brief without `--force`.
 - **tokpack cache**: saved packs keyed by query+options+content
-  hash of candidate files; repeat on an unchanged tree is a
-  cache hit with a one-line header, any relevant edit
-  invalidates (tested hit/miss/invalidate/add/option-change).
+  hash of candidate files, fronted by a metadata fast path
+  (size+mtime/ctime ns+inode+device per candidate) so an
+  unchanged repeat serves from the walk alone — synthetic
+  20k-file/96.8 MB tree hit 23.1 s -> 0.087 s; any metadata
+  change falls back to content hashing, `--strict-cache`
+  always hashes (tested hit/miss/invalidate/add/option-change/
+  same-size edit/touch/mtime-restored edit).
+- **tokpack delta**: `--delta` packs only files changed since
+  the last delta pack for the same root/query/budget (separate
+  `.delta` baseline: metadata + content hash per candidate);
+  first run full, unchanged repeat a tiny no-changes pack.
+  Synthetic 120-file tree, budget 8000: full ~7,334 tokens ->
+  1-edit delta ~905, 2-edit ~1,714, no-change ~53.
 - **tokjanitor**: read-only disk/cache survey — totals, biggest
   dirs/files, `.git`/`target`/`node_modules`/cache sizes, top
   extensions, human or `--json`, in ~15 lines instead of pages

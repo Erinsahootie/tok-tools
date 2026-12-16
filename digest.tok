@@ -1,7 +1,12 @@
 // tokdigest — log digester for AI readers, written in Tok.
-// Collapses repeated/near-duplicate lines (numbers, hex, addresses,
-// timestamps normalised), keeps every distinct error line with
-// context, head and tail, and summarises top patterns.
+// Clusters repeated/near-duplicate lines by normalised signature
+// (paths, addresses, hex/UUIDs, timestamps and standalone digit
+// runs collapsed; codes like E0308 kept, so distinct errors do
+// not merge): one exemplar per pattern, count + first/last line,
+// in first-appearance order. Every distinct error pattern —
+// including every unique (singleton) error line — is shown.
+// --no-cluster restores the legacy digest: every distinct exact
+// error line with context, plus head and tail.
 
 extern fn read(fd:i32, ptr:i64, n:i64) -> i64 !io
 
@@ -22,12 +27,15 @@ g_g_first := alloc(i32, 300000)
 g_g_last := alloc(i32, 300000)
 g_g_count := alloc(i32, 300000)
 g_g_next := alloc(i32, 300000)
+g_g_err := alloc(u8, 300000)
 g_ngroups := 0
 g_hash_cap := 524288
 g_hash := alloc(i32, 524288)
 g_sort_tmp := alloc(i64, 300000)
 g_err_total := 0
 g_err_distinct := 0
+g_exact_cap := 1048576
+g_exact_hash := alloc(i32, 1048576)
 
 fn lower(c:u8) -> u8 {
   if c >= 'A' && c <= 'Z' { ret c + 32 }
@@ -87,8 +95,66 @@ fn is_error_line(a:[]u8) -> bool {
   ret false
 }
 // Normalise into g_norm_pool at g_norm_used; returns length written.
-// Digits -> #, 0x.. -> 0x#, long hex/uuid-ish runs -> #, whitespace
-// collapsed, lowercased.
+// Signature ideas shared with tokloop (case/whitespace/digit runs
+// collapsed so timestamps and line numbers do not mint new
+// patterns), extended for logs: paths -> <path>.ext, 0x.. -> 0x#,
+// long hex/UUID/MAC-ish runs -> #, standalone numbers (with . , : -
+// separators: timestamps, IPs, line:col, sizes) -> #. Digits
+// embedded in an identifier/code are kept (E0308 != E0599,
+// utf8, x86_64), so distinct errors do not merge on their code.
+fn norm_put(c:u8) {
+  if g_norm_used < len(g_norm_pool) - 8 {
+    g_norm_pool[g_norm_used] = c
+    g_norm_used += 1
+  }
+}
+fn norm_puts(s:[]u8) { for i in 0..len(s) { norm_put(s[i]) } }
+fn is_path_char(c:u8) -> bool {
+  ret is_alpha(c) || is_digit(c) || c == '-' || c == '.' ||
+      c == '/' || c == 92 || c == '~' || c == '+' || c == '@'
+}
+// If a path starts at a[i], return its end (exclusive), else -1.
+// Path = contains / or \, and is absolute (/, ./, ../, ~/, drive:)
+// or has >= 2 separators or a file extension on the last segment.
+// Prose like and/or and triples like x86_64/linux stay literal.
+fn path_end(a:[]u8, i:i64) -> i64 {
+  c := a[i]
+  if !is_alpha(c) && c != '/' && c != '.' && c != '~' { ret -1 }
+  j := i
+  drive := false
+  if is_alpha(c) && i + 2 < len(a) && a[i + 1] == ':' &&
+     (a[i + 2] == 92 || a[i + 2] == '/') {
+    drive = true
+    j = i + 2
+  }
+  for j < len(a) && is_path_char(a[j]) { j += 1 }
+  for j > i && a[j - 1] == '.' { j -= 1 }
+  if j - i < 3 { ret -1 }
+  seps := 0
+  last_sep := -1
+  for k in i..j {
+    if a[k] == '/' || a[k] == 92 { seps += 1; last_sep = k }
+  }
+  if seps == 0 || (last_sep == j - 1 && seps < 2) { ret -1 }
+  if drive || c == '/' || c == '~' { ret j }
+  if c == '.' && i + 1 < len(a) && (a[i + 1] == '/' || a[i + 1] == '.') {
+    ret j
+  }
+  if seps >= 2 { ret j }
+  // one separator: need an extension on the last segment
+  dot := -1
+  for k in last_sep + 1..j { if a[k] == '.' { dot = k } }
+  if dot <= last_sep + 1 || j - dot - 1 < 1 || j - dot - 1 > 10 {
+    ret -1
+  }
+  has_alpha := false
+  for k in dot + 1..j {
+    if !is_alpha(a[k]) && !is_digit(a[k]) { ret -1 }
+    if is_alpha(a[k]) { has_alpha = true }
+  }
+  if !has_alpha { ret -1 }
+  ret j
+}
 fn normalise(a:[]u8) -> i64 {
   start := g_norm_used
   i := 0
@@ -98,54 +164,98 @@ fn normalise(a:[]u8) -> i64 {
     if g_norm_used >= len(g_norm_pool) - 8 { break }
     if c == ' ' || c == 9 || c == 13 {
       if !last_space {
-        g_norm_pool[g_norm_used] = ' '
-        g_norm_used += 1
+        norm_put(' ')
         last_space = true
       }
       i += 1
       continue
     }
     last_space = false
-    if c == '0' && i + 2 < len(a) && (a[i + 1] == 'x' || a[i + 1] == 'X') && is_hex(a[i + 2]) {
-      g_norm_pool[g_norm_used] = '0'; g_norm_used += 1
-      g_norm_pool[g_norm_used] = 'x'; g_norm_used += 1
-      g_norm_pool[g_norm_used] = '#'; g_norm_used += 1
+    boundary := i == 0 ||
+      !(is_alpha(a[i - 1]) || is_digit(a[i - 1]) || a[i - 1] == '.')
+    if c == '0' && i + 2 < len(a) && (a[i + 1] == 'x' || a[i + 1] == 'X') &&
+       is_hex(a[i + 2]) && boundary {
+      norm_puts("0x#")
       i += 2
       for i < len(a) && is_hex(a[i]) { i += 1 }
       continue
     }
+    if boundary {
+      pe := path_end(a, i)
+      if pe > i {
+        norm_puts("<path>")
+        // keep the extension: <path>.rs != <path>.log
+        last_sep := -1
+        dot := -1
+        for k in i..pe {
+          if a[k] == '/' || a[k] == 92 { last_sep = k; dot = -1 }
+          if a[k] == '.' && k > last_sep { dot = k }
+        }
+        if dot > last_sep + 1 && pe - dot - 1 >= 1 && pe - dot - 1 <= 10 {
+          ok_ext := true
+          for k in dot + 1..pe {
+            if !is_alpha(a[k]) && !is_digit(a[k]) { ok_ext = false }
+          }
+          if ok_ext {
+            norm_put('.')
+            for k in dot + 1..pe { norm_put(lower(a[k])) }
+          }
+        }
+        i = pe
+        continue
+      }
+      // long hex / UUID / MAC-ish run -> #
+      if is_hex(c) {
+        j := i
+        has_digit := false
+        has_letter := false
+        has_sep := false
+        for j < len(a) && (is_hex(a[j]) || a[j] == '-' || a[j] == ':') {
+          if is_digit(a[j]) { has_digit = true }
+          if is_hex(a[j]) && !is_digit(a[j]) { has_letter = true }
+          if a[j] == '-' || a[j] == ':' { has_sep = true }
+          j += 1
+        }
+        for j > i && (a[j - 1] == '-' || a[j - 1] == ':') { j -= 1 }
+        if has_digit && has_letter && j - i >= 8 &&
+           (has_sep || j - i >= 12 || !is_digit(c)) {
+          norm_put('#')
+          i = j
+          continue
+        }
+      }
+    }
     if is_digit(c) {
-      // number, possibly with . , : - / separators (timestamps, IPs)
-      g_norm_pool[g_norm_used] = '#'; g_norm_used += 1
-      for i < len(a) && (is_digit(a[i]) || a[i] == '.' || a[i] == ',' || a[i] == ':' || a[i] == '-') {
-        // stop separator run before a letter segment like 12abc
-        if !is_digit(a[i]) && i + 1 < len(a) && !is_digit(a[i + 1]) { break }
+      if !boundary {
+        // embedded in a code/identifier: keep (E0308, utf8)
+        norm_put(c)
         i += 1
+        continue
+      }
+      norm_put('#')
+      for i < len(a) && is_digit(a[i]) { i += 1 }
+      for i + 1 < len(a) && is_digit(a[i + 1]) &&
+          (a[i] == '.' || a[i] == ',' || a[i] == ':' || a[i] == '-') {
+        i += 1
+        for i < len(a) && is_digit(a[i]) { i += 1 }
       }
       continue
     }
-    if is_hex(c) && !is_digit(c) {
-      // long hex-ish run containing a digit -> #
-      j := i
-      has_digit := false
-      for j < len(a) && (is_hex(a[j]) || a[j] == '-') {
-        if is_digit(a[j]) { has_digit = true }
-        j += 1
-      }
-      if has_digit && j - i >= 8 {
-        g_norm_pool[g_norm_used] = '#'; g_norm_used += 1
-        i = j
-        continue
-      }
-    }
-    g_norm_pool[g_norm_used] = lower(c)
-    g_norm_used += 1
+    norm_put(lower(c))
     i += 1
   }
   if g_norm_used > start && g_norm_pool[g_norm_used - 1] == ' ' {
     g_norm_used -= 1
   }
   ret g_norm_used - start
+}
+fn norm_eq(a:[]u8, b:[]u8) -> bool {
+  g_norm_used = 0
+  n1 := normalise(a)
+  s1 := sub(g_norm_pool, 0, n1)
+  g_norm_used = n1
+  n2 := normalise(b)
+  ret eq(s1, sub(g_norm_pool, n1, n1 + n2))
 }
 fn group_for(norm:[]u8, line_no:i64) -> i64 {
   bucket := hash_str(norm, g_hash_cap)
@@ -165,10 +275,30 @@ fn group_for(norm:[]u8, line_no:i64) -> i64 {
   g_g_first[g] = i32(line_no)
   g_g_last[g] = i32(line_no)
   g_g_count[g] = 1
+  g_g_err[g] = 0
   g_g_next[g] = g_hash[bucket] - 1
   g_hash[bucket] = i32(g + 1)
   g_ngroups += 1
   ret g
+}
+// Exact-line seen set (open addressing over line indices), so
+// counting distinct exact error lines stays linear even when a
+// clustered warning repeats thousands of times with new paths.
+fn exact_seen(data:[]u8, line:[]u8, ln:i64) -> bool {
+  slot := hash_str(line, g_exact_cap)
+  for probe in 0..g_exact_cap {
+    cur := i64(g_exact_hash[slot])
+    if cur == 0 {
+      g_exact_hash[slot] = i32(ln + 1)
+      ret false
+    }
+    el := cur - 1
+    other := sub(data, i64(g_l_off[el]), i64(g_l_off[el]) + i64(g_l_len[el]))
+    if eq(other, line) { ret true }
+    slot += 1
+    if slot >= g_exact_cap { slot = 0 }
+  }
+  ret false
 }
 fn cmp_group(a:i64, b:i64) -> i64 {
   if g_g_count[a] != g_g_count[b] {
@@ -201,30 +331,57 @@ fn msort(ord:[]i64, lo:i64, hi:i64) {
 }
 fn usage() !io {
   eprint("usage: tokdigest [file|-] [--context N] [--head N] [--tail N] [--top N]\n")
+  eprint("       tokdigest --no-cluster   every distinct exact error + head/tail/context\n")
   eprint("       tokdigest --selftest | --help | --version\n")
-  eprint("No file (or -) reads stdin.\n")
+  eprint("No file (or -) reads stdin. Default clusters repeats: one\n")
+  eprint("exemplar per normalised pattern, count + first/last line.\n")
 }
 fn main() -> i64 !io {
   ctx := 2
   head := 20
   tail := 20
   top := 10
+  cluster := true
   path := alloc(u8, 0)
   i := 1
   for i < nargs() {
     a := arg(i)
     if eq(a, "--version") { print("tokdigest 0.2.0\n"); ret 0 }
     else if eq(a, "--help") || eq(a, "-h") { usage(); ret 0 }
+    else if eq(a, "--no-cluster") { cluster = false; i += 1 }
+    else if eq(a, "--cluster") { cluster = true; i += 1 }
     else if eq(a, "--selftest") {
       fails := 0
       mark := arena_mark()
-      g_norm_used = 0
-      n1 := normalise("2026-12-13 07:00:01 ERROR addr 0xdeadbeef code 42")
-      s1 := sub(g_norm_pool, 0, n1)
-      g_norm_used = n1
-      n2 := normalise("2027-01-01 23:59:59 error addr 0x1234 code 7")
-      s2 := sub(g_norm_pool, n1, n1 + n2)
-      if !eq(s1, s2) { fails += 1; eprint("FAIL normalise grouping\n") }
+      if !norm_eq("2026-12-13 07:00:01 ERROR addr 0xdeadbeef code 42",
+                  "2027-01-01 23:59:59 error addr 0x1234 code 7") {
+        fails += 1; eprint("FAIL normalise grouping\n")
+      }
+      if !norm_eq("warning: unused import at /home/x/proj/src/foo.rs:10:5",
+                  "warning: unused import at crates/y/src/bar.rs:99:1") {
+        fails += 1; eprint("FAIL normalise paths\n")
+      }
+      if !norm_eq("error at C:\\proj\\src\\foo.rs:10",
+                  "error at /home/x/src/bar.rs:99") {
+        fails += 1; eprint("FAIL normalise windows path\n")
+      }
+      if norm_eq("error[E0308]: mismatched types",
+                 "error[E0599]: mismatched types") {
+        fails += 1; eprint("FAIL error codes merged\n")
+      }
+      if norm_eq("error: disk on fire", "error: disk on ice") {
+        fails += 1; eprint("FAIL unique errors merged\n")
+      }
+      if norm_eq("choose and/or deny", "choose yes/no deny") {
+        fails += 1; eprint("FAIL prose slash as path\n")
+      }
+      if !norm_eq("id 550e8400-e29b-41d4-a716-446655440000 done 3",
+                  "id 123e4567-e89b-12d3-a456-426614174000 done 9") {
+        fails += 1; eprint("FAIL normalise uuid\n")
+      }
+      if !norm_eq("heartbeat 1234 in 5.6ms", "heartbeat 987 in 12.3ms") {
+        fails += 1; eprint("FAIL normalise digits\n")
+      }
       if !is_error_line("kernel panic - not syncing") { fails += 1; eprint("FAIL error detect\n") }
       if is_error_line("all services started") { fails += 1; eprint("FAIL error false positive\n") }
       arena_reset(mark)
@@ -284,8 +441,6 @@ fn main() -> i64 !io {
   }
   truncated := pos < len(data)
   // group + error flags; distinct exact error lines tracked
-  err_seen := alloc(i64, 65536)
-  nerr_seen := 0
   for ln in 0..g_nlines {
     line := sub(data, i64(g_l_off[ln]), i64(g_l_off[ln]) + i64(g_l_len[ln]))
     before := g_norm_used
@@ -300,21 +455,26 @@ fn main() -> i64 !io {
     if is_error_line(line) {
       g_l_err[ln] = 1
       g_err_total += 1
-      seen := false
-      for e in 0..nerr_seen {
-        el := err_seen[e]
-        other := sub(data, i64(g_l_off[el]), i64(g_l_off[el]) + i64(g_l_len[el]))
-        if eq(other, line) { seen = true; break }
-      }
-      if !seen {
+      if g >= 0 { g_g_err[g] = 1 }
+      if !exact_seen(data, line, ln) {
         g_err_distinct += 1
-        if nerr_seen < 65536 { err_seen[nerr_seen] = ln; nerr_seen += 1 }
-        g_l_emit[ln] = 2
+        if !cluster { g_l_emit[ln] = 2 }
       }
     }
   }
-  // emit decisions
+  // emit decisions. Cluster mode: exactly one exemplar per
+  // pattern (its first occurrence, so body order is first-
+  // appearance order); unique lines are their own exemplar, so
+  // no unique error is hidden. Head/tail/context re-emission of
+  // repeats is legacy (--no-cluster) behaviour only.
+  if cluster {
+    for ln in 0..g_nlines {
+      g := i64(g_l_group[ln])
+      if g < 0 || i64(g_g_first[g]) == ln { g_l_emit[ln] = 1 }
+    }
+  }
   for ln in 0..g_nlines {
+    if cluster { break }
     if ln < head || ln >= g_nlines - tail { g_l_emit[ln] = 1 }
     g := i64(g_l_group[ln])
     if g >= 0 && i64(g_g_first[g]) == ln { g_l_emit[ln] = 1 }
@@ -338,9 +498,29 @@ fn main() -> i64 !io {
     print(" ("); print(emitted * 100 / g_nlines); print("%)")
   }
   print("\n")
+  repeated := 0
+  err_patterns := 0
+  for g in 0..g_ngroups {
+    if g_g_count[g] > 1 { repeated += 1 }
+    if g_g_err[g] != 0 { err_patterns += 1 }
+  }
   print("distinct patterns: "); print(g_ngroups)
+  if cluster {
+    print(" ("); print(repeated); print(" repeated, ")
+    print(g_nlines - g_ngroups); print(" repeat lines clustered)")
+  }
   print("; error lines: "); print(g_err_total)
-  print(" ("); print(g_err_distinct); print(" distinct, all kept)\n")
+  if cluster {
+    clustered_exact := g_err_distinct - err_patterns
+    if clustered_exact < 0 { clustered_exact = 0 }
+    print(" ("); print(err_patterns)
+    print(" distinct patterns, all shown; "); print(g_err_distinct)
+    print(" distinct exact, "); print(clustered_exact)
+    print(" clustered repeats)\n")
+    print("clustered: one exemplar/pattern; --no-cluster = exact errors+context\n")
+  } else {
+    print(" ("); print(g_err_distinct); print(" distinct, all kept)\n")
+  }
   if truncated { print("note: input truncated at line cap\n") }
   // top patterns
   ord := alloc(i64, g_ngroups)
@@ -368,14 +548,20 @@ fn main() -> i64 !io {
     print(ln + 1); print(": "); print(line)
     g := i64(g_l_group[ln])
     if g >= 0 && g_g_count[g] > 1 && i64(g_g_first[g]) == ln {
-      // consecutive run length
-      run := 1
-      for ln + run < g_nlines && i64(g_l_group[ln + run]) == g { run += 1 }
-      if run > 1 {
-        print("  [x"); print(run); print(" consecutive]")
-      } else {
-        print("  [x"); print(i64(g_g_count[g])); print(" total, last line ")
+      if cluster {
+        print("  [x"); print(i64(g_g_count[g])); print(" total, lines ")
+        print(i64(g_g_first[g]) + 1); print("-")
         print(i64(g_g_last[g]) + 1); print("]")
+      } else {
+        // consecutive run length
+        run := 1
+        for ln + run < g_nlines && i64(g_l_group[ln + run]) == g { run += 1 }
+        if run > 1 {
+          print("  [x"); print(run); print(" consecutive]")
+        } else {
+          print("  [x"); print(i64(g_g_count[g])); print(" total, last line ")
+          print(i64(g_g_last[g]) + 1); print("]")
+        }
       }
     }
     print("\n")

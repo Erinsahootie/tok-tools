@@ -8,7 +8,7 @@ for the Tok language itself:
 
   tokpack       pack a repo's relevant slices under a token budget
   tokindex      defs / refs / callers / blast radius of a symbol
-  tokdigest     collapse a log, keep every distinct error
+  tokdigest     cluster a log, keep every distinct error pattern
   tokpatch      apply a tiny anchored patch, all-or-nothing
   tokproof      run a command, return a tiny proof receipt
   tokbrief      generate an llms.txt / AGENTS.md repo brief in budget
@@ -171,11 +171,21 @@ def t_tokpack(a):
         if not isinstance(q, str):
             raise ToolError("query must be a string")
         cmd += ["--query", q]
+    delta = a.get("delta", False)
+    if not isinstance(delta, bool):
+        raise ToolError("delta must be a boolean")
+    if delta:
+        cmd.append("--delta")
     cache = a.get("cache", True)
     if not isinstance(cache, bool):
         raise ToolError("cache must be a boolean")
     if not cache:
         cmd.append("--no-cache")
+    strict_cache = a.get("strict_cache", False)
+    if not isinstance(strict_cache, bool):
+        raise ToolError("strict_cache must be a boolean")
+    if strict_cache:
+        cmd.append("--strict-cache")
     cache_dir = a.get("cache_dir")
     if cache_dir is not None:
         if not isinstance(cache_dir, str) or not cache_dir:
@@ -216,6 +226,11 @@ def t_tokdigest(a):
     if bool(text) == bool(path):
         raise ToolError("give exactly one of text or path")
     cmd = [str(bins["tokdigest"])]
+    cluster = a.get("cluster", True)
+    if not isinstance(cluster, bool):
+        raise ToolError("cluster must be a boolean")
+    if not cluster:
+        cmd.append("--no-cluster")
     for key in ("context", "head", "tail", "top"):
         v = a.get(key)
         if v is not None:
@@ -358,6 +373,11 @@ def t_tokjanitor(a):
         raise ToolError("json must be a boolean")
     if json_out:
         cmd.append("--json")
+    full = a.get("full", False)
+    if not isinstance(full, bool):
+        raise ToolError("full must be a boolean")
+    if full:
+        cmd.append("--full")
     r = run_cmd(cmd, timeout=300)
     structured = {"exit_code": r.returncode, "stdout": r.stdout,
                   "stderr": r.stderr}
@@ -587,15 +607,19 @@ def req_source(a):
 TOOLS = [
     {
         "name": "tokpack",
-        "description": ("Pack a repo's highest-value slices under a token budget instead of reading whole files. dir + query keywords + budget (e.g. 4000); returns scored windows with path:start-end provenance. Saved-pack cache on by default (content-hash keyed; cache=false bypasses)."),
+        "description": ("Pack a repo's highest-value slices under a token budget instead of reading whole files. dir + query keywords + budget (e.g. 4000); returns scored windows with path:start-end provenance. Saved-pack cache on by default (metadata fast path, content-hash fallback; cache=false bypasses, strict_cache=true always content-hashes). delta=true: only files changed since the last delta pack for same dir/query/budget (first is a full pack recording a baseline; unchanged repeat is a tiny no-changes pack)."),
         "inputSchema": {"type": "object", "properties": {
             "dir": {"type": "string", "description": "Repository/directory to pack"},
             "query": {"type": "string",
                       "description": "Keywords from the task, e.g. 'arena reset exhausted'"},
             "budget": {"type": "integer", "minimum": 100, "default": 4000,
                        "description": "Token budget for the pack"},
+            "delta": {"type": "boolean", "default": False,
+                      "description": "Delta pack: changed/new sections + removed/renamed lists only, vs last delta baseline for same dir/query/budget (baseline still recorded when cache=false; strict_cache=true always hashes)"},
             "cache": {"type": "boolean", "default": True,
-                      "description": "Saved-pack cache (content-hash keyed)"},
+                      "description": "Saved-pack cache (metadata fast path + content-hash fallback); ignored in delta mode except cache_dir locates the baseline"},
+            "strict_cache": {"type": "boolean", "default": False,
+                      "description": "Always content-hash; skip metadata fast path"},
             "cache_dir": {"type": "string",
                           "description": "Cache directory override"}},
             "required": ["dir"]},
@@ -617,7 +641,7 @@ TOOLS = [
     },
     {
         "name": "tokdigest",
-        "description": ("Digest a long log: collapse repeats (numbers/hex/timestamps normalised), keep head/tail and EVERY distinct error. Use instead of reading raw logs. Give text or path."),
+        "description": ("Digest a long log: cluster repeats (paths/numbers/hex/timestamps normalised) to one exemplar + count, every distinct error pattern shown. Use instead of reading raw logs. Give text or path; cluster=false for every distinct exact error + context."),
         "inputSchema": {"type": "object", "properties": {
             "text": {"type": "string", "description": "Log text to digest"},
             "path": {"type": "string", "description": "Log file path"},
@@ -626,7 +650,9 @@ TOOLS = [
             "head": {"type": "integer", "minimum": 0},
             "tail": {"type": "integer", "minimum": 0},
             "top": {"type": "integer", "minimum": 0,
-                    "description": "Top repeated patterns to list"}},
+                    "description": "Top repeated patterns to list"},
+            "cluster": {"type": "boolean", "default": True,
+                        "description": "False = legacy exact-error digest"}},
             "required": []},
         "handler": t_tokdigest,
     },
@@ -687,7 +713,7 @@ TOOLS = [
     },
     {
         "name": "tokjanitor",
-        "description": ("Read-only disk/cache survey: totals, biggest dirs/files, .git/target/node_modules/cache sizes, top extensions. Use instead of du/find. Never deletes; symlinks not followed."),
+        "description": ("Read-only disk/cache survey: totals, biggest dirs/files, .git/target/node_modules/cache sizes, top extensions. Use instead of du/find. Never deletes; symlinks not followed. Special dirs summarised by default (totals exact; top files/extensions skip their internals); full=true for full detail."),
         "inputSchema": {"type": "object", "properties": {
             "dirs": {"type": "array", "items": {"type": "string"},
                      "description": "Roots to survey (default ['.'])"},
@@ -697,7 +723,9 @@ TOOLS = [
                     "description": "Top dirs/files to list (default 10)"},
             "budget": {"type": "integer", "minimum": 100,
                        "description": "Approx token budget; sizes top lists"},
-            "json": {"type": "boolean", "default": False}},
+            "json": {"type": "boolean", "default": False},
+            "full": {"type": "boolean", "default": False,
+                     "description": "Full detail inside special dirs (slower)"}},
             "required": []},
         "handler": t_tokjanitor,
     },

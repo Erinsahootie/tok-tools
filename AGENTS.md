@@ -15,12 +15,18 @@ for other projects: FOR-AI.md.
 - Understanding/fixing something in a repo: `tokpack` first —
   `./tokpack <dir> --budget 4000 --query "keywords from task"`.
   Do not read whole files when a pack answers it. Saved-pack
-  cache is on by default (content-hash keyed; `--no-cache` to
-  bypass) — a "cache hit" header means the tree is unchanged.
+  cache is on by default (metadata fast path, content-hash
+  fallback; `--strict-cache` always hashes, `--no-cache`
+  bypasses) — a "cache hit" header means the tree is unchanged.
+  Re-packing same root/query/budget after edits: `--delta`
+  (changed/new sections + removed/renamed only; first run full
+  + baseline, unchanged repeat is a tiny no-changes pack).
 - Before changing a symbol: `./tokindex <dir> blast <name>` for
   callers/blast radius; `def`/`refs`/`callers`/`stats` as needed.
   Heuristic parsing: verify before surgery.
-- Long logs: `./tokdigest <log>` — never drop a distinct error.
+- Long logs: `./tokdigest <log>` — clusters repeats to one
+  exemplar + count, never drops a distinct error pattern or a
+  unique error; `--no-cluster` for every distinct exact error.
 - Editing: `./tokpatch --check --root <dir> < change.patch` first,
   then without `--check` to apply. Anchors must match exactly once;
   a refusal means the file drifted — re-pack, don't force it.

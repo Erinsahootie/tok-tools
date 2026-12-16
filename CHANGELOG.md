@@ -7,6 +7,68 @@ changelog: tok-lang `CHANGELOG.md`.
 
 ## Unreleased
 
+- tokjanitor summarised special dirs (default; `--full` / MCP
+  `full: true` = legacy full-detail walk): topmost
+  `.git`/`target`/`node_modules`/cache dirs are summed by a lean
+  pass that still `lstat`s every file, so totals, counts,
+  `special` and top dirs stay exact (identical to `--full` and
+  to `du -sb --apparent-size` on the test tree), while skipping
+  per-dir listing, extension/top-file bookkeeping and per-entry
+  path alloc/copy inside them (one reusable path buffer;
+  subdirs via dirent `d_type`, `DT_UNKNOWN`/non-dirs still
+  `lstat`'d). Top files/extensions therefore exclude special
+  internals by default; the report notes it (`summarised_special_dirs`/
+  `summarised_files`/`full` in JSON). Progress/`--quiet`
+  unchanged. Synthetic tmpfs tree (62,002 files, 60,001 in
+  `target/`, 325 dirs): 212 ms -> 178 ms median (1.19x);
+  `--full` 211 ms; totals identical (30,755,555 B).
+
+- tokdigest clustering (default; `--no-cluster` / MCP
+  `cluster: false` = legacy digest): lines grouped by
+  normalised signature — paths -> `<path>.ext`, addresses and
+  long hex/UUID runs -> `#`, standalone digit runs (timestamps,
+  IPs, line:col) -> `#`, digits in codes kept (`E0308` !=
+  `E0599`) — one exemplar per pattern in first-appearance
+  order, `[xN total, lines F-L]`; every distinct error pattern
+  shown, unique error lines never hidden, header counts exact
+  repeats clustered. Legacy mode keeps every distinct exact
+  error with context + head/tail (those flags are legacy-only).
+  Synthetic cargo-style log (2,000 warnings in 4 kinds across
+  97 files + 20 repeated errors + 3 unique, 16,067 lines):
+  previous digest 14,088 lines / 446,714 B / ~154,529 tok ->
+  clustered 41 lines / 2,433 B / ~763 tok (99.5% smaller).
+
+- tokpack delta packs (`--delta`, MCP `delta`): pack only files
+  changed since the last `--delta` pack for the same
+  root/query/budget/max-file-bytes. Separate `.delta` baseline
+  in the cache dir (per candidate: stage-1 metadata + content
+  hash + token estimate; all candidates tracked, not just packed
+  ones). First run = full pack + baseline; repeat = header +
+  changed/new sections + `removed:`/`renamed:` lists (rename =
+  new path with a vanished path's hash, no section);
+  unchanged repeat = tiny no-changes pack; changed files with
+  no selected slice are named, not dropped. Query/options
+  change = fresh baseline (returning resumes the old one);
+  corrupt baseline = full-pack fallback. Delta mode neither
+  reads nor writes the saved-pack cache: `--no-cache` changes
+  nothing for `--delta` (baseline still recorded in
+  `--cache-dir`/`~/.cache/tokpack`), `--strict-cache` always
+  hashes instead of trusting metadata. Synthetic 120-file /
+  93,962-token tree, budget 8000: full 35,235 B/~7,334 tok ->
+  1-edit delta 4,350 B/~905, 2-edit 8,306 B/~1,714, no-change
+  226 B/~53.
+
+- tokpack cache fast path: a per-options state file records
+  each candidate's size + mtime/ctime (ns) + inode + device;
+  an unchanged repeat serves the pack from the walk alone
+  without reading candidate contents (synthetic 20k-file /
+  96.8 MB tree: hit 23.1 s -> 0.087 s). Any metadata change
+  falls back to the content hash (touch-only still hits and
+  refreshes state; same-size and mtime-restored edits miss,
+  ctime catches the latter). Residual same-size/same-inode
+  edit inside timestamp granularity documented in tokpack.md;
+  `--strict-cache` (MCP `strict_cache`) always content-hashes.
+
 - tokjanitor progress: long scans print
   `tokjanitor: scanning... N files, M dirs` to stderr every
   20,000 files (stdout report/JSON unchanged), `--quiet`

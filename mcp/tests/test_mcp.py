@@ -156,6 +156,23 @@ with tempfile.TemporaryDirectory() as td:
     check("tokdigest-text", not res["isError"] and "fatal: boom" in text)
     res, text = c.text("tokdigest", {"text": "x", "path": str(log)})
     check("tokdigest-both-rejected", res["isError"])
+    # clustering default + cluster=false legacy exact errors
+    ctext = ("warning: unused import at src/a.rs:1:1\n"
+             "warning: unused import at src/b.rs:2:2\n"
+             "warning: unused import at crates/z/src/c.rs:7:7\n"
+             "error: unique disk fire\n")
+    res, text = c.text("tokdigest", {"text": ctext})
+    cbody = text.split("---\n", 1)[1] if "---\n" in text else ""
+    check("tokdigest-cluster-default",
+          not res["isError"] and "[x3 total, lines 1-3]" in cbody
+          and cbody.count("unused import") == 1
+          and "error: unique disk fire" in cbody, text)
+    res, text = c.text("tokdigest", {"text": ctext, "cluster": False})
+    check("tokdigest-cluster-false",
+          not res["isError"] and "src/b.rs:2:2" in text
+          and "distinct, all kept" in text, text)
+    res, text = c.text("tokdigest", {"text": ctext, "cluster": "no"})
+    check("tokdigest-cluster-bad-type", res["isError"], text)
 
     # tokpatch: dry-run default, apply, drift refusal
     patchwork = td / "patchwork"; patchwork.mkdir()
@@ -236,6 +253,35 @@ with tempfile.TemporaryDirectory() as td:
                                    "cache_dir": str(cache_dir)})
     check("tokpack-cache-bypass", not res["isError"]
           and "cache hit" not in text, text[:200])
+    res, text = c.text("tokpack", {"dir": str(repo), "budget": 600,
+                                   "query": "arena reset",
+                                   "strict_cache": True,
+                                   "cache_dir": str(cache_dir)})
+    check("tokpack-strict-cache-hit", not res["isError"]
+          and text.startswith("# tokpack cache hit"), text[:200])
+
+    # tokpack delta passthrough: baseline, no-changes, edit-only
+    delta_dir = repo.parent / "deltacache-mcp"
+    dargs = {"dir": str(repo), "budget": 600, "query": "arena reset",
+             "delta": True, "cache_dir": str(delta_dir)}
+    res, text = c.text("tokpack", dargs)
+    check("tokpack-delta-baseline", not res["isError"]
+          and text.startswith("# tokpack delta")
+          and "full pack, baseline recorded" in text, text[:200])
+    res, text = c.text("tokpack", dargs)
+    check("tokpack-delta-no-changes", not res["isError"]
+          and "delta: no changes" in text, text[:200])
+    main_rs = repo / "src" / "main.rs"
+    main_rs.write_text(main_rs.read_text()
+                       + "// arena reset delta edit\n")
+    res, text = c.text("tokpack", dargs)
+    check("tokpack-delta-edit-only", not res["isError"]
+          and "1 changed" in text and "main.rs" in text
+          and "arena.rs:" not in text, text[:300])
+    # cache=false still records/uses the delta baseline
+    res, text = c.text("tokpack", dict(dargs, cache=False))
+    check("tokpack-delta-no-cache", not res["isError"]
+          and "delta: no changes" in text, text[:200])
 
     # tokjanitor human + json
     res, text = c.text("tokjanitor", {"dirs": [str(repo)], "top": 3})
@@ -246,7 +292,17 @@ with tempfile.TemporaryDirectory() as td:
                                       "json": True})
     rep = res.get("structuredContent", {}).get("report", {})
     check("tokjanitor-json", not res["isError"]
-          and rep.get("files", 0) > 0 and "special" in rep, text[:300])
+          and rep.get("files", 0) > 0 and "special" in rep
+          and rep.get("full") is False
+          and "summarised_special_dirs" in rep, text[:300])
+    res, text = c.text("tokjanitor", {"dir": str(repo), "top": 3,
+                                      "json": True, "full": True})
+    rep = res.get("structuredContent", {}).get("report", {})
+    check("tokjanitor-full", not res["isError"]
+          and rep.get("full") is True
+          and rep.get("summarised_special_dirs") == 0, text[:300])
+    res, text = c.text("tokjanitor", {"dir": str(repo), "full": "yes"})
+    check("tokjanitor-full-type-iserror", res["isError"])
     res, text = c.text("tokjanitor", {"dirs": ["/nonexistent-xyz"]})
     check("tokjanitor-bad-dir-iserror", res["isError"])
 

@@ -12,7 +12,7 @@ Written with the Python standard library only: no SDK, no
 |---|---|---|
 | `tokpack` | Pack a repo's highest-value slices under a token budget | Read 1% of a repo, get the part that answers the question (~187× measured) |
 | `tokindex` | def / refs / callers / blast radius / stats | Know what a change breaks without grepping |
-| `tokdigest` | Collapse a log, keep every distinct error | 50,000 lines → the story, no unique error dropped |
+| `tokdigest` | Cluster a log's repeats, keep every distinct error pattern | 16,067 cargo-style lines → 41, no unique error dropped |
 | `tokpatch` | Anchored patch, verified all-or-nothing (dry-run default) | Edit without rewriting whole files; drift refuses safely |
 | `tokproof` | Run a command, tiny proof receipt + tree hash | Cite counts/hash instead of asserting tests pass |
 | `tokbrief` | llms.txt / AGENTS.md brief inside a token budget | Onboard the next AI without reading the repo |
@@ -78,7 +78,8 @@ you are about to touch instead of reading files. `tokpack`'s
 saved-pack cache is on by default over MCP too (`cache=false`
 bypasses, `cache_dir` overrides `~/.cache/tokpack`; a repeat on
 an unchanged tree returns a `cache hit` header + the cached
-pack). The copy-paste hard rules live in
+pack). `delta=true` packs only files changed since the last
+delta pack for the same dir/query/budget. The copy-paste hard rules live in
 [../FOR-AI.md](../FOR-AI.md).
 
 ## Security — read this
@@ -89,7 +90,8 @@ pack). The copy-paste hard rules live in
   (`tokjanitor` is strictly read-only). `tokloop` writes only its
   ledger state file (`root/.tokloop` by default). `tokpack` also writes its
   saved-pack cache (`~/.cache/tokpack` by default, or
-  `cache_dir`; `cache=false` writes nothing). Use
+  `cache_dir`; `cache=false` writes no cache, but a
+  `delta=true` call still records its `.delta` baseline there). Use
   `TOK_MCP_ROOTS`.
 - **`tokpatch` writes** under its root, but only with
   `apply=true`; the default is a dry-run check that writes nothing.

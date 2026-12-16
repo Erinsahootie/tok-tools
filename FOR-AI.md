@@ -16,7 +16,11 @@ https://github.com/Erinsahootie/tok-lang).
    (2–4k tokens, not the repo). Saved-pack cache is on by
    default: keyed by query+options+content hash, so a repeat
    question on an unchanged tree is a cache hit and any relevant
-   edit invalidates it. Only read a full file when a pack proves
+   edit invalidates it. Re-packing the same root/query/budget
+   after edits: add `--delta` (MCP `delta=true`) — first run is
+   the full pack, repeats send only changed/new sections plus
+   removed/renamed lists, and an unchanged repeat is a tiny
+   no-changes pack. Only read a full file when a pack proves
    you need that exact file.
 2. **tokproof receipts, not gate logs.** Run builds/tests/clippy
    through `tokproof --json --root <dir> -- <command>` and cite
@@ -24,8 +28,10 @@ https://github.com/Erinsahootie/tok-lang).
    Never ingest a raw gate log to find one failure; use
    `tokdiag <log>` when you need the failures as structured JSON.
 3. **tokdigest every long log.** Build logs, emulator traces, CI
-   output: `tokdigest <log>` first, always. Repeats collapse,
-   every distinct error is kept. Never read a raw long log.
+   output: `tokdigest <log>` first, always. Repeats cluster to
+   one exemplar + count, every distinct error pattern is kept
+   (`--no-cluster` for every distinct exact error). Never read
+   a raw long log.
 4. **tokpatch edits, not file rewrites.** Anchored, all-or-
    nothing, refuses on drift: `tokpatch --check --root <dir> <
    change.patch`, then apply. A refusal means the file moved —
@@ -94,7 +100,11 @@ https://github.com/Erinsahootie/tok-lang).
 
 - tokpack: 747,362-token repo → 3,987 tokens for a PMP query
   (~187×); repeat on an unchanged tree is a cache hit.
-- tokdigest: 50,000-line log → 340 lines, every distinct error kept.
+  `--delta` re-pack (synthetic 120-file tree, budget 8000):
+  full ~7,334 tokens → 1-edit delta ~905, 2-edit ~1,714,
+  no-change ~53.
+- tokdigest: 16,067-line cargo-style log → 41 lines (~763 tok
+  vs ~154,529 before clustering), every distinct error pattern kept.
 - tokindex: 3,454 symbols / 70,740 refs indexed in ~0.35 s.
 - tokpatch reports tokens saved vs rewriting; dogfooded at
   90–97% saved on real edits.

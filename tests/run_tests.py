@@ -4,7 +4,7 @@
 Builds all ten with tokc.py into a temp dir, creates synthetic
 fixtures, and asserts behaviour. Exit 0 iff all checks pass.
 """
-import os, subprocess, sys, tempfile, pathlib
+import os, subprocess, sys, tempfile, time, pathlib
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 TOK = pathlib.Path(os.environ.get("TOK_LANG", ROOT.parent / "tok-lang"))
@@ -94,12 +94,18 @@ with tempfile.TemporaryDirectory() as td:
     r = run([bins["tokindex"], str(repo), "def", "no_such_symbol_xyz"])
     check("index-notfound-exit1", r.returncode == 1)
 
-    # tokdigest: 20k lines, planted distinct errors
+    # tokdigest: 20k lines, planted repeated errors (one
+    # signature: digits/addr normalised) + unique errors
     log = td / "big.log"
     planted = []
+    uniques = {500: "ERROR unique alpha meltdown",
+               5500: "panic: unique beta frobnicate",
+               15500: "ERROR unique gamma disk fire"}
     with log.open("w") as f:
         for i in range(20000):
-            if i % 2000 == 1000:
+            if i in uniques:
+                f.write(uniques[i] + "\n")
+            elif i % 2000 == 1000:
                 e = f"2026-12-13 07:00:{i%60:02d} ERROR planted failure #{i//2000} addr 0x{i:08x}"
                 planted.append(e)
                 f.write(e + "\n")
@@ -107,8 +113,13 @@ with tempfile.TemporaryDirectory() as td:
                 f.write(f"2026-12-13 07:{i//60%60:02d}:{i%60:02d} INFO heartbeat {i} addr 0x{i*7%16**8:08x}\n")
     r = run([bins["tokdigest"], str(log)])
     check("digest-exit", r.returncode == 0, r.stderr)
-    check("digest-all-planted-errors",
-          all(f"planted failure #{k}" in r.stdout for k in range(len(planted))))
+    body = r.stdout.split("---\n", 1)[1]
+    check("digest-planted-clustered",
+          "planted failure #0" in body
+          and "[x10 total, lines 1001-19001]" in body
+          and "planted failure #9" not in body, body)
+    check("digest-unique-errors-kept",
+          all(u in body for u in uniques.values()), body)
     out_lines = len(r.stdout.splitlines())
     check("digest-compression", out_lines < 500, f"out={out_lines}")
     check("digest-header", "lines in: 20000" in r.stdout)
@@ -116,6 +127,54 @@ with tempfile.TemporaryDirectory() as td:
     check("digest-stdin", r2.returncode == 0 and "lines in: 20000" in r2.stdout)
     r = run([bins["tokdigest"], str(td / "nope.log")])
     check("digest-missing-exit1", r.returncode == 1)
+
+    # tokdigest clustering: paths/addresses/digits normalised,
+    # error codes kept distinct, one exemplar per pattern in
+    # first-appearance order, unique errors never hidden
+    clog = td / "cluster.log"
+    clog.write_text(
+        "error[E0308]: mismatched types at /home/a/proj/src/foo.rs:10:5 addr 0x1111\n"
+        "warning: unused import: `std::fmt` at src/a.rs:1:1\n"
+        "error[E0599]: no method named `frobnicate` at src/a.rs:3:3\n"
+        "error[E0308]: mismatched types at /other/path/bar.rs:99:12 addr 0x2222\n"
+        "warning: unused import: `std::fmt` at src/b.rs:2:2\n"
+        "panic: unique boom in worker-3\n"
+        "warning: unused import: `std::fmt` at crates/z/src/c.rs:7:7\n"
+        "INFO heartbeat 123 addr 0xaaaa\n"
+        "INFO heartbeat 456 addr 0xbbbb\n"
+        "error: disk on fire\n")
+    r = run([bins["tokdigest"], str(clog)])
+    body = r.stdout.split("---\n", 1)[1] if "---\n" in r.stdout else ""
+    check("digest-cluster-counts-exact",
+          "[x2 total, lines 1-4]" in body
+          and "[x3 total, lines 2-7]" in body
+          and "[x2 total, lines 8-9]" in body
+          and "distinct patterns: 6 (3 repeated, 4 repeat lines clustered)"
+              in r.stdout
+          and "5 distinct patterns, all shown; 8 distinct exact, "
+              "3 clustered repeats" in r.stdout, r.stdout)
+    check("digest-cluster-one-exemplar",
+          body.count("unused import") == 1
+          and body.count("mismatched types") == 1
+          and "bar.rs" not in body and "src/b.rs" not in body, body)
+    check("digest-cluster-uniques-preserved",
+          "error[E0599]: no method named `frobnicate`" in body
+          and "panic: unique boom" in body
+          and "error: disk on fire" in body, body)
+    order = [body.index(t) for t in
+             ("error[E0308]", "warning: unused import", "error[E0599]",
+              "panic: unique boom", "INFO heartbeat", "error: disk on fire")]
+    check("digest-cluster-first-appearance-order",
+          order == sorted(order), body)
+    r = run([bins["tokdigest"], "--no-cluster", str(clog)])
+    check("digest-no-cluster-exact-errors",
+          r.returncode == 0 and "bar.rs:99:12" in r.stdout
+          and r.stdout.count("unused import") >= 3
+          and "8 distinct, all kept" in r.stdout
+          and "clustered:" not in r.stdout, r.stdout)
+    r = run([bins["tokdigest"], "--cluster", str(clog)])
+    check("digest-cluster-flag", "[x3 total, lines 2-7]" in r.stdout,
+          r.stdout)
 
     # --- tokpatch ---
     import hashlib, json as _json
@@ -305,6 +364,213 @@ with tempfile.TemporaryDirectory() as td:
     check("pack-no-cache", "cache hit" not in r7.stdout
           and sorted(p.name for p in cache_dir.glob("*.pack")) == before)
 
+    # --- tokpack cache metadata fast path ---
+    # state file (size+mtime/ctime ns+ino+dev per candidate)
+    # serves repeats without hashing contents; any metadata
+    # change falls back to the content hash.
+    frepo = td / "fastrepo"
+    (frepo / "src").mkdir(parents=True)
+    fmain = frepo / "src" / "main.rs"
+    fmain.write_text("pub fn arena_reset() { /* AAAA */ }\n"
+                     + "// filler arena reset\n" * 20)
+    fcache = td / "fastcache"
+    fargs = [bins["tokpack"], str(frepo), "--budget", "600",
+             "--query", "arena reset", "--cache-dir", str(fcache)]
+    f1 = run(fargs)
+    check("pack-fast-miss-first", "cache hit" not in f1.stdout
+          and "AAAA" in f1.stdout, f1.stdout[:200])
+    check("pack-fast-state-stored",
+          len(list(fcache.glob("*.state"))) == 1
+          and list(fcache.glob("*.state"))[0].read_text()
+          .startswith("tokpack-state-v1 key="))
+    f2 = run(fargs)
+    check("pack-fast-hit", f2.stdout.startswith("# tokpack cache hit key=")
+          and f2.stdout.split("\n", 1)[1] == f1.stdout, f2.stdout[:200])
+    # touch only: metadata changes, content does not -> still a
+    # hit (content-hash fallback), state refreshed for next run
+    st = fmain.stat()
+    os.utime(fmain, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+    f3 = run(fargs)
+    check("pack-fast-touch-still-hit",
+          f3.stdout.startswith("# tokpack cache hit key=")
+          and f3.stdout.split("\n", 1)[1] == f1.stdout, f3.stdout[:200])
+    f3b = run(fargs)
+    check("pack-fast-hit-after-touch",
+          f3b.stdout.startswith("# tokpack cache hit key="), f3b.stdout[:200])
+    # same-size edit must never serve stale
+    time.sleep(0.02)
+    fmain.write_text(fmain.read_text().replace("AAAA", "BBBB"))
+    f4 = run(fargs)
+    check("pack-fast-same-size-edit-miss", "cache hit" not in f4.stdout
+          and "BBBB" in f4.stdout and "AAAA" not in f4.stdout,
+          f4.stdout[:200])
+    f5 = run(fargs)
+    check("pack-fast-hit-after-edit",
+          f5.stdout.startswith("# tokpack cache hit key=")
+          and "BBBB" in f5.stdout, f5.stdout[:200])
+    # same-size edit with mtime restored exactly: ctime moves,
+    # so the fast path must not serve stale either
+    time.sleep(0.02)
+    st = fmain.stat()
+    fmain.write_text(fmain.read_text().replace("BBBB", "CCCC"))
+    os.utime(fmain, ns=(st.st_atime_ns, st.st_mtime_ns))
+    f6 = run(fargs)
+    check("pack-fast-mtime-restored-edit-miss",
+          "cache hit" not in f6.stdout and "CCCC" in f6.stdout,
+          f6.stdout[:200])
+    # --strict-cache always content-hashes, still hits unchanged
+    f7 = run(fargs + ["--strict-cache"])
+    check("pack-strict-cache-hit",
+          f7.stdout.startswith("# tokpack cache hit key=")
+          and "CCCC" in f7.stdout, f7.stdout[:200])
+    # corrupt state falls back to content hash and is repaired
+    state_file = list(fcache.glob("*.state"))[0]
+    state_file.write_text("garbage\n")
+    f8 = run(fargs)
+    check("pack-fast-corrupt-state-fallback",
+          f8.stdout.startswith("# tokpack cache hit key=")
+          and state_file.read_text().startswith("tokpack-state-v1 key="),
+          f8.stdout[:200])
+    # state intact but pack deleted: regenerate, never error
+    for p in fcache.glob("*.pack"):
+        p.unlink()
+    f9 = run(fargs)
+    check("pack-fast-missing-pack-regenerates",
+          "cache hit" not in f9.stdout and "CCCC" in f9.stdout,
+          f9.stdout[:200])
+    # --no-cache writes no state either
+    ncache = td / "nocache"
+    run([bins["tokpack"], str(frepo), "--budget", "600",
+         "--query", "arena reset", "--no-cache",
+         "--cache-dir", str(ncache)])
+    check("pack-no-cache-no-state", not ncache.exists()
+          or not list(ncache.glob("*.state")))
+
+    # --- tokpack delta packs ---
+    # first --delta = full pack + baseline (.delta, separate
+    # from .pack/.state cache); repeats emit only changed/new
+    # sections + removed/renamed lists; unchanged = tiny pack
+    drepo = td / "deltarepo"
+    (drepo / "src").mkdir(parents=True)
+    for i in range(8):
+        (drepo / "src" / f"f{i}.rs").write_text(
+            f"pub fn arena_reset_{i}() {{ /* MARK{i} */ }}\n"
+            + "// arena reset filler\n" * 30)
+    (drepo / "src" / "plain.rs").write_text("fn plain() { let x = 1; }\n")
+    dcache = td / "deltacache"
+    dargs = [bins["tokpack"], str(drepo), "--budget", "2000",
+             "--query", "arena reset", "--cache-dir", str(dcache),
+             "--delta"]
+    d1 = run(dargs)
+    check("pack-delta-baseline-full", d1.returncode == 0
+          and d1.stdout.startswith("# tokpack delta\n")
+          and "full pack, baseline recorded" in d1.stdout
+          and "MARK0" in d1.stdout and "MARK7" in d1.stdout,
+          d1.stdout[:200])
+    check("pack-delta-state-separate",
+          len(list(dcache.glob("*.delta"))) == 1
+          and not list(dcache.glob("*.pack"))
+          and not list(dcache.glob("*.state"))
+          and list(dcache.glob("*.delta"))[0].read_text()
+          .startswith("tokpack-delta-v1\n"))
+    d2 = run(dargs)
+    check("pack-delta-no-changes", "delta: no changes" in d2.stdout
+          and "MARK0" not in d2.stdout
+          and len(d2.stdout) < len(d1.stdout) // 10, d2.stdout[:200])
+    # touch only: metadata moves, hash does not -> no changes
+    st = (drepo / "src" / "f1.rs").stat()
+    os.utime(drepo / "src" / "f1.rs",
+             ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+    d3 = run(dargs)
+    check("pack-delta-touch-no-changes", "delta: no changes" in d3.stdout,
+          d3.stdout[:200])
+    # one edit: only that file's section
+    time.sleep(0.02)
+    f2 = drepo / "src" / "f2.rs"
+    f2.write_text(f2.read_text().replace("MARK2", "CHANGED2"))
+    d4 = run(dargs)
+    full = run([bins["tokpack"], str(drepo), "--budget", "2000",
+                "--query", "arena reset", "--no-cache"])
+    check("pack-delta-edit-only", "1 changed, 0 new, 0 removed" in d4.stdout
+          and "CHANGED2" in d4.stdout and "MARK0" not in d4.stdout
+          and "MARK7" not in d4.stdout
+          and len(d4.stdout) < len(full.stdout) // 3, d4.stdout[:300])
+    # rename + delete + new + changed-but-no-query-match
+    os.rename(drepo / "src" / "f3.rs", drepo / "src" / "moved.rs")
+    (drepo / "src" / "f4.rs").unlink()
+    (drepo / "src" / "new.rs").write_text(
+        "pub fn arena_reset_new() { /* NEWFILE */ }\n")
+    (drepo / "src" / "plain.rs").write_text("fn plain() { let x = 2; }\n")
+    d5 = run(dargs)
+    check("pack-delta-rename-delete-new",
+          "1 changed, 1 new, 1 removed, 1 renamed" in d5.stdout
+          and "renamed: " in d5.stdout and "moved.rs" in d5.stdout
+          and "removed: " in d5.stdout and "f4.rs" in d5.stdout
+          and "NEWFILE" in d5.stdout
+          and "MARK3" not in d5.stdout and "MARK4" not in d5.stdout,
+          d5.stdout[:400])
+    check("pack-delta-changed-no-slices-named",
+          "changed but no slices shown: " in d5.stdout
+          and "plain.rs" in d5.stdout, d5.stdout[:400])
+    # query change = fresh baseline; returning resumes the old one
+    d6 = run([bins["tokpack"], str(drepo), "--budget", "2000",
+              "--query", "other thing", "--cache-dir", str(dcache),
+              "--delta"])
+    check("pack-delta-query-change-full",
+          "full pack, baseline recorded" in d6.stdout, d6.stdout[:200])
+    d7 = run([bins["tokpack"], str(drepo), "--budget", "3000",
+              "--query", "arena reset", "--cache-dir", str(dcache),
+              "--delta"])
+    check("pack-delta-budget-change-full",
+          "full pack, baseline recorded" in d7.stdout, d7.stdout[:200])
+    d8 = run(dargs)
+    check("pack-delta-baseline-resumes", "delta: no changes" in d8.stdout,
+          d8.stdout[:200])
+    # corrupt baseline = full pack fallback, then repaired
+    for p in dcache.glob("*.delta"):
+        p.write_text("garbage\n")
+    d9 = run(dargs)
+    check("pack-delta-corrupt-fallback",
+          "baseline corrupt/unusable; full pack fallback" in d9.stdout
+          and "MARK0" in d9.stdout, d9.stdout[:200])
+    d10 = run(dargs)
+    check("pack-delta-corrupt-repaired",
+          "delta: no changes" in d10.stdout, d10.stdout[:200])
+    # a normal (non-delta) pack does not advance the baseline
+    time.sleep(0.02)
+    f0 = drepo / "src" / "f0.rs"
+    f0.write_text(f0.read_text().replace("MARK0", "EDITED0"))
+    run([bins["tokpack"], str(drepo), "--budget", "2000",
+         "--query", "arena reset", "--no-cache"])
+    d11 = run(dargs)
+    check("pack-delta-normal-pack-no-advance",
+          "1 changed" in d11.stdout and "EDITED0" in d11.stdout,
+          d11.stdout[:200])
+    # --strict-cache: always hash; same-size edit, mtime restored
+    time.sleep(0.02)
+    f1 = drepo / "src" / "f1.rs"
+    st = f1.stat()
+    f1.write_text(f1.read_text().replace("MARK1", "ZZZZ1"))
+    os.utime(f1, ns=(st.st_atime_ns, st.st_mtime_ns))
+    d12 = run(dargs + ["--strict-cache"])
+    check("pack-delta-strict-hash-edit",
+          "1 changed" in d12.stdout and "ZZZZ1" in d12.stdout,
+          d12.stdout[:200])
+    # --no-cache + --delta: saved-pack cache bypassed, delta
+    # baseline still recorded (in --cache-dir), no .pack/.state
+    dcache2 = td / "deltacache2"
+    dargs2 = [bins["tokpack"], str(drepo), "--budget", "2000",
+              "--query", "arena reset", "--cache-dir", str(dcache2),
+              "--delta", "--no-cache"]
+    d13 = run(dargs2)
+    d14 = run(dargs2)
+    check("pack-delta-no-cache-baseline",
+          "full pack, baseline recorded" in d13.stdout
+          and "delta: no changes" in d14.stdout
+          and len(list(dcache2.glob("*.delta"))) == 1
+          and not list(dcache2.glob("*.pack"))
+          and not list(dcache2.glob("*.state")), d14.stdout[:200])
+
     # --- tokjanitor ---
     jan = td / "janwork"
     (jan / "src").mkdir(parents=True)
@@ -329,8 +595,17 @@ with tempfile.TemporaryDirectory() as td:
           and "cache=500 B(1)" in r.stdout, r.stdout)
     check("janitor-top-dirs", "target" in r.stdout.split("top dirs:")[1]
           and "node_modules" in r.stdout.split("top dirs:")[1], r.stdout)
-    check("janitor-top-files", "target/debug/app" in r.stdout, r.stdout)
-    check("janitor-extensions", "(none)=" in r.stdout and ".rs=" in r.stdout,
+    # default: special dirs summarised — totals exact, but top
+    # files/extensions skip their internals; report says so
+    check("janitor-summarised", "summarised" in r.stdout
+          and "--full" in r.stdout
+          and "target/debug/app" not in r.stdout
+          and "src/a.rs" in r.stdout, r.stdout)
+    check("janitor-extensions", ".rs=" in r.stdout
+          and "(none)=" not in r.stdout, r.stdout)
+    r = run([bins["tokjanitor"], str(jan), "--top", "5", "--full"])
+    check("janitor-full-top-files", "target/debug/app" in r.stdout
+          and "(none)=" in r.stdout and "summarised" not in r.stdout,
           r.stdout)
     r = run([bins["tokjanitor"], str(jan), "--top", "3", "--json"])
     try:
@@ -340,9 +615,55 @@ with tempfile.TemporaryDirectory() as td:
     check("janitor-json", rep.get("files") == 7
           and rep.get("special", {}).get("target", {}).get("bytes") == 50000
           and rep.get("special", {}).get(".git", {}).get("bytes") == 7000
-          and rep["top_files"][0]["bytes"] == 50000
+          and rep["top_files"][0]["bytes"] == 3000
+          and rep.get("full") is False
+          and rep.get("summarised_special_dirs") == 4
+          and rep.get("summarised_files") == 4
           and rep["total_bytes"] == 3000 + 1000 + 50000 + 20000 + 7000 + 500 + 100,
           r.stdout[:400])
+    r = run([bins["tokjanitor"], str(jan), "--top", "3", "--json", "--full"])
+    try:
+        rep_full = _json.loads(r.stdout)
+    except Exception:
+        rep_full = {}
+    check("janitor-json-full-equal",
+          rep_full.get("full") is True
+          and rep_full.get("summarised_special_dirs") == 0
+          and rep_full["top_files"][0]["bytes"] == 50000
+          and all(rep_full[k] == rep[k] for k in
+                  ("roots", "total_bytes", "files", "dirs", "symlinks",
+                   "unreadable", "special", "top_dirs")),
+          r.stdout[:400])
+    # nested special + symlinks inside target: summarised totals
+    # must equal full totals, nested target not double-counted
+    jan2 = td / "janwork2"
+    (jan2 / "src").mkdir(parents=True)
+    (jan2 / "target" / "sub" / "target").mkdir(parents=True)
+    (jan2 / "src" / "big.rs").write_bytes(b"x" * 3000)
+    (jan2 / "target" / "app").write_bytes(b"z" * 50000)
+    (jan2 / "target" / "sub" / "target" / "deep.bin").write_bytes(b"d" * 7000)
+    try:
+        os.symlink("../src/big.rs", jan2 / "target" / "link")
+        os.symlink("/nope-xyz", jan2 / "target" / "dangling")
+    except OSError:
+        pass
+    reps = []
+    for extra in ([], ["--full"]):
+        r = run([bins["tokjanitor"], str(jan2), "--json", "--quiet"] + extra)
+        try:
+            reps.append(_json.loads(r.stdout))
+        except Exception:
+            reps.append({})
+    check("janitor-nested-special-equal",
+          len(reps) == 2 and reps[0] and reps[1]
+          and all(reps[0][k] == reps[1][k] for k in
+                  ("total_bytes", "files", "dirs", "symlinks",
+                   "unreadable", "special", "top_dirs"))
+          and reps[0]["special"]["target"]["dirs"] == 1
+          and reps[0]["summarised_files"] == 2
+          and reps[0]["top_files"][0]["bytes"] == 3000
+          and reps[1]["top_files"][0]["bytes"] == 50000,
+          str(reps)[:400])
     r = run([bins["tokjanitor"], str(td / "nope")])
     check("janitor-missing-exit1", r.returncode == 1)
     r = run([bins["tokjanitor"], "--version"])
@@ -351,10 +672,11 @@ with tempfile.TemporaryDirectory() as td:
     check("janitor-budget", r.returncode == 0 and len(r.stdout) < 1200,
           f"len={len(r.stdout)}")
     # progress: >20k files prints to stderr, stdout stays clean;
-    # --quiet suppresses it
+    # --quiet suppresses it. Files live under target/ so this
+    # also proves progress fires in the summarised walk.
     big = td / "janbig"
     for d in range(21):
-        sub = big / f"d{d}"
+        sub = big / "target" / f"d{d}"
         sub.mkdir(parents=True)
         for f in range(1000):
             (sub / f"f{f}").touch()

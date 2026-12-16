@@ -15,9 +15,10 @@
 - **tokindex** (`index.tok`): definitions, references, callers,
   blast radius. `./tokindex <dir> blast step --depth 2`
   Heuristic textual parsing — a map, verify before surgery.
-- **tokdigest** (`digest.tok`): collapse a log's repeats, keep
-  every distinct error line with context. `./tokdigest boot.log`
-  Invariant: no distinct error line is ever dropped.
+- **tokdigest** (`digest.tok`): cluster a log's repeats to one
+  exemplar + count, keep every distinct error pattern.
+  `./tokdigest boot.log` (`--no-cluster` = every distinct exact
+  error with context). Invariant: no unique error is dropped.
 - **tokpatch** (`patch.tok`): tiny anchored patch instead of
   rewriting whole files; all anchors verified before any write,
   drift/ambiguity refuses everything untouched, tokens saved
@@ -53,6 +54,8 @@
 - **tokpack cache**: saved packs on by default, keyed by
   query+options+content hash; repeat on unchanged tree = cache
   hit header + cached pack; `--no-cache` / `--cache-dir DIR`.
+  `--delta`: only files changed since the last delta pack for
+  the same root/query/budget (first run full + baseline).
 
 ## MCP server (for AIs)
 
