@@ -67,6 +67,19 @@ python3 mcp/tests/test_mcp.py    # MCP protocol + tool checks
 for t in tokpack tokindex tokdigest tokpatch tokproof tokbrief tokdiag tokjanitor tokloop tokweb tokfmt toklint tokdeps tokbench tokdoc toksemdiff; do ./$t --selftest; done
 ```
 
+## Identity — Bright & Cool (vibrant)
+
+Old Pluto palette is retired; never reintroduce it. These
+CLI tools are plain text (no UI/ANSI/badges/window chrome).
+Any future coloured surface uses only: Vibrant Blue
+`#0339F8`, Vibrant Indigo `#3C40C6` (active fill), Violet
+`#8F00FF` (hover), Turquoise `#40E0D0` (highlight), Indigo
+depth `#4B0082`, muted/deep turquoise `#2EB8A8`/`#0E7C72`,
+cool greys `#101014`–`#F4F4F8` + `#FFFFFF`. Window controls:
+right side, Windows order — minimize Vibrant Blue `#0339F8`
+line, maximize Violet `#8F00FF` square outline, close red
+ring O only (no X, no fill). Full table: README "Identity".
+
 ## Changing the tools
 
 Sources are `pack.tok`, `index.tok`, `digest.tok`, `patch.tok`,

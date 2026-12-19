@@ -142,6 +142,27 @@ That is the honest current reality.
   execute only as documented per tool — read tokpatch.md,
   tokproof.md, tokbrief.md before wiring them into an agent.
 
+## Identity — Bright & Cool (vibrant)
+
+The Tok family identity is Bright & Cool; the old Pluto
+palette is retired everywhere, tok-tools included. These are
+plain-text CLI tools — no UI, no ANSI colour, no badges, no
+window chrome — so there is no coloured surface to recolour
+today. Any future UI, docs site, badge, diagram, or coloured
+output here must use exactly: Vibrant Blue `#0339F8`,
+Vibrant Indigo `#3C40C6` (active/selected fill, white text),
+Violet `#8F00FF` (hover, white text), Turquoise `#40E0D0`
+(highlight; dark text on it), Indigo depth `#4B0082`
+(titlebar/depth, white text), muted/deep turquoise
+`#2EB8A8` / `#0E7C72`, and the cool-grey ramp `#101014`,
+`#1A1A21`, `#23232C`, `#2E2E38`, `#3D3D4A`, `#555562`,
+`#737382`, `#9A9AA8`, `#BEBEC9`, `#D6D6DE`, `#E8E8EE`,
+`#F4F4F8`, `#FFFFFF` (non-active = greyed outline `#737382`,
+no fill). Window controls, wherever a window ever appears:
+right side, Windows order — minimize = Vibrant Blue
+`#0339F8` horizontal line, maximize = Violet `#8F00FF`
+square outline, close = red ring O only (no X, no fill).
+
 ## Version
 
 Current version: **0.2.0** — family-wide semantic versioning by

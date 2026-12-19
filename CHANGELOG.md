@@ -6,6 +6,10 @@ the whole Tok family, recorded in `VERSION`. Full family
 changelog: tok-lang `CHANGELOG.md`.
 
 ## Unreleased
+- Identity: Bright & Cool vibrant palette adopted (README +
+  AGENTS); audit found no old Pluto palette, UI, colour, or
+  window controls in these plain-text CLI tools to replace.
+
 - Six new tools (16 total, MCP 19): tokfmt, toklint, tokdeps,
   tokbench, tokdoc, toksemdiff — all Tok, --selftest each,
   MCP handlers/schemas/tests, dogfooded (see README proof).

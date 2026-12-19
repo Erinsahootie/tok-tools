@@ -82,6 +82,15 @@ python3 tests/run_tests.py
 python3 mcp/tests/test_mcp.py
 ```
 
+## Identity
+
+Bright & Cool vibrant (old Pluto palette retired): Vibrant
+Blue #0339F8, Vibrant Indigo #3C40C6, Violet #8F00FF,
+Turquoise #40E0D0, cool greys #101014-#F4F4F8. Plain-text
+CLI, no UI/colour today; window controls if ever: minimize
+#0339F8 line, maximize #8F00FF square outline, close red
+ring O only. Detail: README "Identity".
+
 ## Docs
 
 - [README.md](README.md), [FOR-AI.md](FOR-AI.md),
