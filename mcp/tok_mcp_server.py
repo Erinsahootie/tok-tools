@@ -102,7 +102,9 @@ def check_root(path):
 def ensure_binaries():
     bins = {n: TOOLS_DIR / n for n in ("tokpack", "tokindex", "tokdigest",
                                        "tokpatch", "tokproof", "tokbrief",
-                                       "tokdiag", "tokjanitor", "tokloop", "tokweb")}
+                                       "tokdiag", "tokjanitor", "tokloop", "tokweb",
+                                       "tokfmt", "toklint", "tokdeps",
+                                       "tokbench", "tokdoc", "toksemdiff")}
     missing = [n for n, p in bins.items() if not (p.is_file() and os.access(p, os.X_OK))]
     if missing and not os.environ.get("TOK_MCP_NO_AUTOBUILD"):
         build = TOOLS_DIR / "build.sh"
@@ -462,6 +464,50 @@ def t_tokweb(a):
         pass
     return result(text, structured, is_error=r.returncode != 0)
 
+def _files(a):
+    fs=a.get("files")
+    if not isinstance(fs,list) or not fs or len(fs)>64 or not all(isinstance(x,str) and x for x in fs):
+        raise ToolError("files must be a non-empty array of up to 64 paths")
+    out=[]
+    for f in fs:
+        p=check_root(f)
+        if not p.is_file(): raise ToolError(f"not a file: {p}")
+        out.append(str(p))
+    return out
+
+def t_tokfmt(a):
+    bins=ensure_binaries(); cmd=[str(bins["tokfmt"])]
+    mode=a.get("mode","stdout")
+    if mode not in ("stdout","check","write"): raise ToolError("mode stdout|check|write")
+    if mode!="stdout": cmd.append("--"+mode)
+    return tool_result_from_process(run_cmd(cmd+_files(a)),"tokfmt",ok_codes=(0,1) if mode=="check" else (0,))
+
+def t_toklint(a):
+    bins=ensure_binaries()
+    return tool_result_from_process(run_cmd([str(bins["toklint"])]+_files(a)),"toklint",ok_codes=(0,1))
+
+def t_tokdeps(a):
+    bins=ensure_binaries()
+    return tool_result_from_process(run_cmd([str(bins["tokdeps"])]+_files(a)),"tokdeps",ok_codes=(0,1))
+
+def t_tokbench(a):
+    bins=ensure_binaries(); command=a.get("command")
+    if not isinstance(command,list) or not command or not all(isinstance(x,str) and x for x in command):
+        raise ToolError("command must be a non-empty array of strings")
+    runs=a.get("runs",5)
+    if not isinstance(runs,int) or isinstance(runs,bool) or not 1<=runs<=1000: raise ToolError("runs 1..1000")
+    cmd=[str(bins["tokbench"]),"--runs",str(runs),"--json","--"]+command
+    return tool_result_from_process(run_cmd(cmd,timeout=300),"tokbench",ok_codes=tuple(range(256)))
+
+def t_tokdoc(a):
+    bins=ensure_binaries(); cmd=[str(bins["tokdoc"])]
+    if a.get("llms"): cmd.append("--llms")
+    return tool_result_from_process(run_cmd(cmd+_files(a)),"tokdoc")
+
+def t_toksemdiff(a):
+    bins=ensure_binaries(); fs=_files({"files":[a.get("old"),a.get("new")]})
+    return tool_result_from_process(run_cmd([str(bins["toksemdiff"]),"--json"]+fs),"toksemdiff",ok_codes=(0,1))
+
 
 def tokc_path():
     p = LANG_DIR / "tokc.py"
@@ -763,6 +809,12 @@ TOOLS = [
             "required": []},
         "handler": t_tokweb,
     },
+    {"name":"tokfmt","description":"Format Tok/C-like files: brace indent, trailing-ws/tab/CRLF normalise. mode stdout|check|write; check lists would-change.","inputSchema":{"type":"object","properties":{"files":{"type":"array","items":{"type":"string"}},"mode":{"type":"string","enum":["stdout","check","write"],"default":"stdout"}},"required":["files"]},"handler":t_tokfmt},
+    {"name":"toklint","description":"Lint files: long-line/trailing-ws/tab/TODO/FIXME/duplicate-fn/final-newline, file:line:rule. Findings are a normal answer.","inputSchema":{"type":"object","properties":{"files":{"type":"array","items":{"type":"string"}}},"required":["files"]},"handler":t_toklint},
+    {"name":"tokdeps","description":"Module graph edges (use/import/include/require) + Tok use cycle detection for given files.","inputSchema":{"type":"object","properties":{"files":{"type":"array","items":{"type":"string"}}},"required":["files"]},"handler":t_tokdeps},
+    {"name":"tokbench","description":"Benchmark a command N runs: min/median/max/mean ms + exit tally, JSON. WARNING executes command, trusted only.","inputSchema":{"type":"object","properties":{"command":{"type":"array","items":{"type":"string"}},"runs":{"type":"integer","minimum":1,"maximum":1000,"default":5}},"required":["command"]},"handler":t_tokbench},
+    {"name":"tokdoc","description":"Extract signatures + doc comments from .tok files to markdown/llms with token estimate; read API without whole files.","inputSchema":{"type":"object","properties":{"files":{"type":"array","items":{"type":"string"}},"llms":{"type":"boolean","default":False}},"required":["files"]},"handler":t_tokdoc},
+    {"name":"toksemdiff","description":"Semantic diff two files: added/removed/changed symbols + line/word/token deltas, JSON. Review without raw diff.","inputSchema":{"type":"object","properties":{"old":{"type":"string"},"new":{"type":"string"}},"required":["old","new"]},"handler":t_toksemdiff},
     {
         "name": "tok_compile",
         "description": ("Compile Tok source to source-annotated assembly (x86_64 or riscv). Call tok_reference first if you don't know Tok."),

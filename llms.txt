@@ -1,6 +1,6 @@
 # tok-tools
 
-> Ten tools an AI reaches for daily, written in Tok (the
+> Sixteen tools an AI reaches for daily, written in Tok (the
 > token-efficient language designed for an AI author), plus an
 > MCP server that exposes them — and the Tok compiler — to any
 > MCP-capable AI. MIT licence. An AI's biggest cost is reading;
@@ -63,6 +63,7 @@
 Python stdlib only. Tools (13): `tokpack` (cache on by default), `tokindex`,
 `tokdigest`, `tokpatch` (dry-run unless apply=true), `tokproof`,
 `tokbrief`, `tokdiag`, `tokjanitor`, `tokloop`, `tokweb`,
+`tokfmt`, `toklint`, `tokdeps`, `tokbench`, `tokdoc`, `toksemdiff`,
 `tok_compile` (Tok →
 RISC-V/x86-64 assembly), `tok_run` (compile + run natively;
 executes code, not a sandbox), `tok_reference` (Tok-for-AI book

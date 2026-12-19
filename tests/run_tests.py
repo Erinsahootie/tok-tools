@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Integration tests for the ten Tok AI tools.
+"""Integration tests for the sixteen Tok AI tools.
 
-Builds all ten with tokc.py into a temp dir, creates synthetic
+Builds all sixteen with tokc.py into a temp dir, creates synthetic
 fixtures, and asserts behaviour. Exit 0 iff all checks pass.
 """
 import os, subprocess, sys, tempfile, time, pathlib
@@ -29,7 +29,9 @@ with tempfile.TemporaryDirectory() as td:
     for t, out in [("pack", "tokpack"), ("index", "tokindex"), ("digest", "tokdigest"),
          ("patch", "tokpatch"), ("proof", "tokproof"), ("brief", "tokbrief"),
          ("diag", "tokdiag"), ("janitor", "tokjanitor"),
-         ("loop", "tokloop"), ("web", "tokweb")]:
+         ("loop", "tokloop"), ("web", "tokweb"),
+         ("fmt", "tokfmt"), ("lint", "toklint"), ("deps", "tokdeps"),
+         ("bench", "tokbench"), ("doc", "tokdoc"), ("semdiff", "toksemdiff")]:
         r = run([sys.executable, str(TOK / "tokc.py"), str(ROOT / f"{t}.tok"),
                  "--target", "x86_64", "--elf", "-o", str(td / f"{out}.elf")])
         check(f"build-{out}", r.returncode == 0, r.stderr[-300:])
@@ -777,6 +779,24 @@ with tempfile.TemporaryDirectory() as td:
         rep = {}
     check("proof-budget-ok", r.returncode == 0
           and rep.get("over_budget") is False, r.stdout)
+
+    # --- new tools fmt/lint/deps/bench/doc/semdiff ---
+    f1 = td / "a.tok"; f1.write_text("// hi\nfn add(a:i64) -> i64 {\nret a + 1   \n}\n")
+    r = run([bins["tokfmt"], str(f1)])
+    check("fmt-indent", r.returncode == 0 and "  ret a + 1\n" in r.stdout, r.stdout)
+    r = run([bins["tokfmt"], "--check", str(f1)])
+    check("fmt-check", r.returncode == 1, r.stdout)
+    r = run([bins["toklint"], str(f1)])
+    check("lint-trailing", r.returncode == 1 and "trailing-ws" in r.stdout, r.stdout)
+    f2 = td / "b.tok"; f2.write_text('use "a.tok"\nfn main() !io { print(add(1)) }\n')
+    r = run([bins["tokdeps"], str(f1), str(f2)])
+    check("deps-edge", "a.tok" in r.stdout and "edges:" in r.stdout, r.stdout)
+    r = run([bins["tokbench"], "--runs", "2", "--", "/bin/true"])
+    check("bench-true", r.returncode == 0 and "median" in r.stdout, r.stdout)
+    r = run([bins["tokdoc"], "--llms", str(f1)])
+    check("doc-sig", "fn add" in r.stdout, r.stdout)
+    r = run([bins["toksemdiff"], str(f1), str(f2)])
+    check("semdiff-change", r.returncode == 1 and ("added" in r.stdout), r.stdout)
 
 print(f"\n{checks - len(fails)}/{checks} checks passed")
 sys.exit(1 if fails else 0)

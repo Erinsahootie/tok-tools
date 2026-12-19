@@ -1,6 +1,6 @@
 # tok-tools — AI tools written in Tok
 
-Ten tools an AI reaches for daily, written in
+Sixteen tools an AI reaches for daily, written in
 [Tok](../tok-lang) itself: few tokens, no undefined behaviour,
 effects in signatures, predictable assembly. MIT licence.
 
@@ -16,16 +16,24 @@ effects in signatures, predictable assembly. MIT licence.
 | **tokjanitor** | `janitor.tok` | Context janitor: read-only disk/cache survey, tiny structured report |
 | **tokloop** | `loop.tok` | Attempt ledger / loop breaker: STOP receipt + exit 3 after 3 same-signature failures |
 | **tokweb** | `web.tok` | Webpage HTML -> clean markdown, token saving in header |
+| **tokfmt** | `fmt.tok` | Formatter: brace indent, trailing-ws/tab/CRLF normalise, --check/--write |
+| **toklint** | `lint.tok` | Lint: long-line, trailing-ws, tab, TODO/FIXME, duplicate fn, final newline |
+| **tokdeps** | `deps.tok` | Module graph: use/import/include/require edges + Tok use cycles |
+| **tokbench** | `bench.tok` | Benchmark harness: runs/warmup, min/median/max/mean ms, exit tally |
+| **tokdoc** | `doc.tok` | Docs from .tok: signatures + doc comments, markdown/llms, token estimate |
+| **toksemdiff** | `semdiff.tok` | Semantic diff: added/removed/changed symbols + size deltas |
 
 Per-tool docs: [tokpack](tokpack.md) · [tokindex](tokindex.md) ·
 [tokdigest](tokdigest.md) · [tokpatch](tokpatch.md) ·
 [tokproof](tokproof.md) · [tokbrief](tokbrief.md) ·
 [tokdiag](tokdiag.md) · [tokjanitor](tokjanitor.md) ·
-[tokloop](tokloop.md) · [tokweb](tokweb.md).
+[tokloop](tokloop.md) · [tokweb](tokweb.md) ·
+[tokfmt](tokfmt.md) · [toklint](toklint.md) · [tokdeps](tokdeps.md) ·
+[tokbench](tokbench.md) · [tokdoc](tokdoc.md) · [toksemdiff](toksemdiff.md).
 
 **For other AIs:** an MCP server in [`mcp/`](mcp/README.md)
-exposes all ten tools plus `tok_compile`, `tok_run`, and
-`tok_reference` (13 tools) to any MCP-capable client (Claude
+exposes all sixteen tools plus `tok_compile`, `tok_run`, and
+`tok_reference` (19 tools) to any MCP-capable client (Claude
 Code, Cursor, …). Python stdlib only, zero install. AI readers:
 start with [FOR-AI.md](FOR-AI.md) (copy-paste token-saver hard
 rules), [llms.txt](llms.txt) / [AGENTS.md](AGENTS.md).
@@ -36,9 +44,9 @@ Needs `../tok-lang` beside this repo (override with `TOK_LANG=`),
 Python 3, and clang.
 
 ```sh
-./build.sh              # tokc.py compiles all ten
-./build.sh --selfhost   # self-hosted Tok compiler compiles all ten
-for t in tokpack tokindex tokdigest tokpatch tokproof tokbrief tokdiag tokjanitor tokloop tokweb; do ./$t --selftest; done
+./build.sh              # tokc.py compiles all sixteen
+./build.sh --selfhost   # self-hosted Tok compiler compiles all sixteen
+for t in tokpack tokindex tokdigest tokpatch tokproof tokbrief tokdiag tokjanitor tokloop tokweb tokfmt toklint tokdeps tokbench tokdoc toksemdiff; do ./$t --selftest; done
 python3 tests/run_tests.py   # integration checks
 python3 mcp/tests/test_mcp.py  # MCP protocol checks
 ```
@@ -109,6 +117,12 @@ That is the honest current reality.
   headings/links/lists/code kept); synthetic article page
   tokens~ 9,813 -> 523 (94% saved), small page 81%. Not a
   browser; JS-rendered content is absent, honestly.
+- **tokfmt/toklint/tokdeps**: fmt idempotent on 23 files, lint
+  44 findings/14 files (37 pre-existing long lines), deps cycle
+  detection incl. `../` and self-cycles (synthetic, exit 1).
+- **tokbench/tokdoc/toksemdiff**: bench `/bin/true` median
+  0.635 ms; tokdoc own sources 13,729 -> 1,699 tokens;
+  semdiff reformat-is-not-a-change, exit 1 on symbol changes.
 
 ## Shared limits
 

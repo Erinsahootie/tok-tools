@@ -1,0 +1,598 @@
+// tokdeps — dependency graph for given files, written in Tok.
+// Usage: tokdeps FILE...
+// Parses dependency edges, one heuristic pass per line:
+//   Tok/Rust   use "file.tok"          use crate::foo::bar;
+//   Python/JS  import os, sys          from foo.bar import baz
+//              import {x} from "react" import "side.css"
+//              export {z} from "./z"   import("./dyn.js")
+//   Go         import "fmt"  and import ( "fmt" ... ) blocks
+//   C/C++      #include <stdio.h>      #include "local.h"
+//   JS         require("./y.js") anywhere on a line
+// Prints "FILE -> TARGET" per unique edge ("FILE -> (none)" for
+// a file with none), then any cycles, then file/edge/cycle
+// counts. Cycle detection covers Tok use "..." edges between
+// the given files, resolved relative to the importing file
+// (./ and ../ normalised), else by unique basename.
+// Exit 1 if a cycle is found or a file cannot be read, 2 usage.
+
+g_emit := true
+g_import_block := false
+g_q_end := 0
+g_fpool := alloc(u8, 1048576)
+g_fpool_used := 0
+g_f_off := alloc(i64, 4096)
+g_f_len := alloc(i64, 4096)
+g_nfiles := 0
+g_pool := alloc(u8, 4194304)
+g_pool_used := 0
+g_e_from := alloc(i64, 65536)
+g_e_off := alloc(i64, 65536)
+g_e_len := alloc(i64, 65536)
+g_e_tok := alloc(i64, 65536)
+g_nedges := 0
+g_state := alloc(i64, 4096)
+g_stack := alloc(i64, 4096)
+g_stack_len := 0
+g_cycles := 0
+g_norm_a := alloc(u8, 8192)
+g_norm_b := alloc(u8, 8192)
+g_join := alloc(u8, 8192)
+
+fn eq(a:[]u8, b:[]u8) -> bool {
+  if len(a) != len(b) { ret false }
+  for i in 0..len(a) { if a[i] != b[i] { ret false } }
+  ret true
+}
+fn starts(s:[]u8, p:[]u8) -> bool {
+  if len(s) < len(p) { ret false }
+  for i in 0..len(p) { if s[i] != p[i] { ret false } }
+  ret true
+}
+fn find_from(s:[]u8, p:[]u8, from:i64) -> i64 {
+  if len(p) == 0 || len(s) < len(p) { ret -1 }
+  i := from
+  for i + len(p) <= len(s) {
+    ok := true
+    for j in 0..len(p) { if s[i + j] != p[j] { ok = false } }
+    if ok { ret i }
+    i += 1
+  }
+  ret -1
+}
+fn is_alpha(c:u8) -> bool {
+  ret (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+fn is_ident(c:u8) -> bool {
+  ret is_alpha(c) || (c >= '0' && c <= '9')
+}
+fn is_space(c:u8) -> bool { ret c == ' ' || c == 9 }
+fn trim(s:[]u8) -> []u8 {
+  lo := 0
+  hi := len(s)
+  for lo < hi && is_space(s[lo]) { lo += 1 }
+  for hi > lo && is_space(s[hi - 1]) { hi -= 1 }
+  ret sub(s, lo, hi)
+}
+fn strip_tail(s:[]u8) -> []u8 {
+  t := trim(s)
+  for len(t) > 0 && (t[len(t) - 1] == ';' || t[len(t) - 1] == ',') {
+    t = trim(sub(t, 0, len(t) - 1))
+  }
+  ret t
+}
+fn strip_as(s:[]u8) -> []u8 {
+  at := find_from(s, " as ", 0)
+  if at >= 0 { ret trim(sub(s, 0, at)) }
+  ret trim(s)
+}
+fn first_token(s:[]u8) -> []u8 {
+  j := 0
+  for j < len(s) && !is_space(s[j]) && s[j] != ';' && s[j] != ',' {
+    j += 1
+  }
+  ret sub(s, 0, j)
+}
+// Quoted string starting at s[i] (' or "); sets g_q_end past it.
+fn quoted_at(s:[]u8, i:i64) -> []u8 {
+  g_q_end = i
+  if i >= len(s) || (s[i] != '"' && s[i] != 39) {
+    ret alloc(u8, 0)
+  }
+  q := s[i]
+  j := i + 1
+  for j < len(s) {
+    if s[j] == 92 && j + 1 < len(s) { j += 2 }
+    else if s[j] == q {
+      g_q_end = j + 1
+      ret sub(s, i + 1, j)
+    } else { j += 1 }
+  }
+  ret alloc(u8, 0)
+}
+fn first_quoted(s:[]u8) -> []u8 {
+  for i in 0..len(s) {
+    if s[i] == '"' || s[i] == 39 { ret quoted_at(s, i) }
+  }
+  ret alloc(u8, 0)
+}
+fn reset_all() {
+  g_nfiles = 0
+  g_fpool_used = 0
+  g_nedges = 0
+  g_pool_used = 0
+  g_stack_len = 0
+  g_cycles = 0
+}
+fn add_file(path:[]u8) -> i64 {
+  if g_nfiles >= 4096 { ret -1 }
+  if g_fpool_used + len(path) > len(g_fpool) { ret -1 }
+  g_f_off[g_nfiles] = g_fpool_used
+  g_f_len[g_nfiles] = len(path)
+  for i in 0..len(path) {
+    g_fpool[g_fpool_used] = path[i]
+    g_fpool_used += 1
+  }
+  g_nfiles += 1
+  ret g_nfiles - 1
+}
+fn file_path(i:i64) -> []u8 {
+  ret sub(g_fpool, g_f_off[i], g_f_off[i] + g_f_len[i])
+}
+fn edge_target(e:i64) -> []u8 {
+  ret sub(g_pool, g_e_off[e], g_e_off[e] + g_e_len[e])
+}
+fn add_edge(from:i64, target:[]u8, tok:bool) {
+  t := strip_tail(target)
+  if len(t) == 0 || from < 0 { ret }
+  for e in 0..g_nedges {
+    if g_e_from[e] == from && eq(edge_target(e), t) {
+      if tok { g_e_tok[e] = 1 }
+      ret
+    }
+  }
+  if g_nedges >= 65536 { ret }
+  if g_pool_used + len(t) > len(g_pool) { ret }
+  g_e_from[g_nedges] = from
+  g_e_off[g_nedges] = g_pool_used
+  g_e_len[g_nedges] = len(t)
+  if tok { g_e_tok[g_nedges] = 1 } else { g_e_tok[g_nedges] = 0 }
+  for i in 0..len(t) {
+    g_pool[g_pool_used] = t[i]
+    g_pool_used += 1
+  }
+  g_nedges += 1
+}
+fn has_edge(from:i64, target:[]u8) -> bool {
+  for e in 0..g_nedges {
+    if g_e_from[e] == from && eq(edge_target(e), target) {
+      ret true
+    }
+  }
+  ret false
+}
+// require("x") anywhere on the line; returns edges added.
+fn parse_requires(from:i64, t:[]u8) -> i64 {
+  added := 0
+  pos := 0
+  for pos < len(t) {
+    at := find_from(t, "require", pos)
+    if at < 0 { ret added }
+    pos = at + 7
+    if at > 0 && (is_ident(t[at - 1]) || t[at - 1] == '.') {
+      continue
+    }
+    j := at + 7
+    for j < len(t) && is_space(t[j]) { j += 1 }
+    if j >= len(t) || t[j] != '(' { continue }
+    j += 1
+    for j < len(t) && is_space(t[j]) { j += 1 }
+    target := quoted_at(t, j)
+    if len(target) > 0 {
+      add_edge(from, target, false)
+      added += 1
+      pos = g_q_end
+    }
+  }
+  ret added
+}
+fn parse_line(from:i64, raw:[]u8) {
+  t := trim(raw)
+  if g_import_block {
+    if starts(t, ")") { g_import_block = false; ret }
+    target := first_quoted(t)
+    if len(target) > 0 { add_edge(from, target, false) }
+    ret
+  }
+  if len(t) == 0 { ret }
+  if starts(t, "//") || starts(t, "/*") || starts(t, "*") { ret }
+  if starts(t, "#") && !starts(t, "#include") { ret }
+  if parse_requires(from, t) > 0 { ret }
+  if starts(t, "#include") {
+    rest := trim(sub(t, 8, len(t)))
+    if len(rest) > 0 && rest[0] == '<' {
+      j := 1
+      for j < len(rest) && rest[j] != '>' { j += 1 }
+      if j < len(rest) { add_edge(from, sub(rest, 1, j), false) }
+    } else {
+      target := first_quoted(rest)
+      if len(target) > 0 { add_edge(from, target, false) }
+    }
+    ret
+  }
+  if starts(t, "use ") || starts(t, "use\t") {
+    rest := trim(sub(t, 4, len(t)))
+    if len(rest) > 0 && rest[0] == '"' {
+      target := quoted_at(rest, 0)
+      if len(target) > 0 { add_edge(from, target, true) }
+    } else {
+      add_edge(from, strip_as(strip_tail(rest)), false)
+    }
+    ret
+  }
+  if starts(t, "import(") {
+    target := first_quoted(t)
+    if len(target) > 0 { add_edge(from, target, false) }
+    ret
+  }
+  if starts(t, "import ") || starts(t, "import\t") {
+    rest := trim(sub(t, 7, len(t)))
+    if starts(rest, "(") {
+      target := first_quoted(rest)
+      if len(target) > 0 {
+        add_edge(from, target, false)
+      } else {
+        g_import_block = true
+      }
+      ret
+    }
+    if len(rest) > 0 && (rest[0] == '"' || rest[0] == 39) {
+      target := quoted_at(rest, 0)
+      if len(target) > 0 { add_edge(from, target, false) }
+      ret
+    }
+    at := find_from(rest, " from ", 0)
+    if at >= 0 {
+      after := trim(sub(rest, at + 6, len(rest)))
+      target := first_quoted(after)
+      if len(target) > 0 {
+        add_edge(from, target, false)
+      } else {
+        add_edge(from, first_token(after), false)
+      }
+      ret
+    }
+    if starts(rest, "static ") {
+      rest = trim(sub(rest, 7, len(rest)))
+    }
+    // import a, b as c  (Python) / import com.foo.Bar; (Java)
+    pos := 0
+    for pos <= len(rest) {
+      j := pos
+      for j < len(rest) && rest[j] != ',' { j += 1 }
+      part := strip_as(strip_tail(sub(rest, pos, j)))
+      if len(part) > 0 && part[0] != '(' {
+        add_edge(from, first_token(part), false)
+      }
+      if j >= len(rest) { ret }
+      pos = j + 1
+    }
+    ret
+  }
+  if starts(t, "from ") || starts(t, "from\t") {
+    rest := trim(sub(t, 5, len(t)))
+    if len(rest) > 0 && (rest[0] == '"' || rest[0] == 39) {
+      target := quoted_at(rest, 0)
+      if len(target) > 0 { add_edge(from, target, false) }
+    } else {
+      // Require "from X import ..." shape so prose lines in
+      // docstrings ("from Linux generates import stubs") skip.
+      target := first_token(rest)
+      after := trim(sub(rest, len(target), len(rest)))
+      if starts(after, "import ") || starts(after, "import\t") ||
+         eq(after, "import") {
+        add_edge(from, target, false)
+      }
+    }
+    ret
+  }
+  if starts(t, "export ") {
+    at := find_from(t, " from ", 0)
+    if at >= 0 {
+      after := trim(sub(t, at + 6, len(t)))
+      target := first_quoted(after)
+      if len(target) > 0 { add_edge(from, target, false) }
+    }
+    ret
+  }
+}
+fn parse_text(from:i64, text:[]u8) {
+  g_import_block = false
+  pos := 0
+  for pos < len(text) {
+    j := pos
+    for j < len(text) && text[j] != 10 { j += 1 }
+    hi := j
+    if hi > pos && text[hi - 1] == 13 { hi -= 1 }
+    parse_line(from, sub(text, pos, hi))
+    if j >= len(text) { pos = len(text) } else { pos = j + 1 }
+  }
+}
+fn basename(s:[]u8) -> []u8 {
+  at := -1
+  for i in 0..len(s) { if s[i] == '/' { at = i } }
+  if at < 0 { ret s }
+  ret sub(s, at + 1, len(s))
+}
+fn dirname(s:[]u8) -> []u8 {
+  at := -1
+  for i in 0..len(s) { if s[i] == '/' { at = i } }
+  if at <= 0 { ret alloc(u8, 0) }
+  ret sub(s, 0, at)
+}
+// Textual path normalisation into buf: drop "." and empty
+// segments, resolve ".." against earlier segments.
+fn normalize(s:[]u8, buf:[]u8) -> []u8 {
+  seg_off := alloc(i64, 512)
+  nseg := 0
+  out := 0
+  absolute := len(s) > 0 && s[0] == '/'
+  if absolute && out < len(buf) { buf[out] = '/'; out += 1 }
+  pos := 0
+  for pos <= len(s) {
+    j := pos
+    for j < len(s) && s[j] != '/' { j += 1 }
+    seg := sub(s, pos, j)
+    if len(seg) == 0 || eq(seg, ".") {
+      // skip
+    } else if eq(seg, "..") && nseg > 0 {
+      prev_start := seg_off[nseg - 1]
+      prev := sub(buf, prev_start, out)
+      if eq(trim(prev), "..") || starts(prev, "/..") {
+        if nseg < 512 && out < len(buf) - 3 {
+          seg_off[nseg] = out
+          nseg += 1
+          if out > 0 && buf[out - 1] != '/' {
+            buf[out] = '/'
+            out += 1
+          }
+          buf[out] = '.'
+          buf[out + 1] = '.'
+          out += 2
+        }
+      } else {
+        nseg -= 1
+        out = prev_start
+      }
+    } else if eq(seg, "..") && !absolute {
+      if nseg < 512 && out < len(buf) - 3 {
+        seg_off[nseg] = out
+        nseg += 1
+        if out > 0 && buf[out - 1] != '/' {
+          buf[out] = '/'
+          out += 1
+        }
+        buf[out] = '.'
+        buf[out + 1] = '.'
+        out += 2
+      }
+    } else if !eq(seg, "..") {
+      if nseg < 512 && out + len(seg) + 1 < len(buf) {
+        seg_off[nseg] = out
+        nseg += 1
+        if out > 0 && buf[out - 1] != '/' {
+          buf[out] = '/'
+          out += 1
+        }
+        for i in 0..len(seg) {
+          buf[out] = seg[i]
+          out += 1
+        }
+      }
+    }
+    if j >= len(s) { pos = len(s) + 1 } else { pos = j + 1 }
+  }
+  ret sub(buf, 0, out)
+}
+fn match_normalized(target:[]u8) -> i64 {
+  want := normalize(target, g_norm_a)
+  for i in 0..g_nfiles {
+    have := normalize(file_path(i), g_norm_b)
+    if eq(want, have) { ret i }
+  }
+  ret -1
+}
+// Resolve a Tok use target to a given file, or -1.
+fn resolve(from:i64, target:[]u8) -> i64 {
+  hit := match_normalized(target)
+  if hit >= 0 { ret hit }
+  dir := dirname(file_path(from))
+  if len(dir) > 0 && len(dir) + len(target) + 1 < len(g_join) {
+    n := 0
+    for i in 0..len(dir) { g_join[n] = dir[i]; n += 1 }
+    g_join[n] = '/'
+    n += 1
+    for i in 0..len(target) { g_join[n] = target[i]; n += 1 }
+    hit = match_normalized(sub(g_join, 0, n))
+    if hit >= 0 { ret hit }
+  }
+  base := basename(target)
+  found := -1
+  count := 0
+  for i in 0..g_nfiles {
+    if eq(basename(file_path(i)), base) {
+      found = i
+      count += 1
+    }
+  }
+  if count == 1 { ret found }
+  ret -1
+}
+fn dfs(u:i64) !io {
+  g_state[u] = 1
+  g_stack[g_stack_len] = u
+  g_stack_len += 1
+  for e in 0..g_nedges {
+    if g_e_from[e] != u || g_e_tok[e] != 1 { continue }
+    v := resolve(u, edge_target(e))
+    if v < 0 { continue }
+    if g_state[v] == 1 {
+      g_cycles += 1
+      if g_emit {
+        print("cycle: ")
+        at := 0
+        for k in 0..g_stack_len {
+          if g_stack[k] == v { at = k }
+        }
+        for k in at..g_stack_len {
+          print(file_path(g_stack[k]))
+          print(" -> ")
+        }
+        print(file_path(v))
+        print("\n")
+      }
+    } else if g_state[v] == 0 {
+      dfs(v)
+    }
+  }
+  g_stack_len -= 1
+  g_state[u] = 2
+}
+fn detect_cycles() -> i64 !io {
+  for i in 0..g_nfiles { g_state[i] = 0 }
+  g_stack_len = 0
+  g_cycles = 0
+  for i in 0..g_nfiles {
+    if g_state[i] == 0 { dfs(i) }
+  }
+  ret g_cycles
+}
+fn usage() !io {
+  eprint("usage: tokdeps FILE...\n")
+  eprint("       tokdeps --selftest | --help | --version\n")
+  eprint("Prints dependency edges + counts; exit 1 on a Tok\n")
+  eprint("use cycle among the given files.\n")
+}
+fn selftest() -> i64 !io {
+  fails := 0
+  g_emit = false
+  reset_all()
+  a := add_file("a.tok")
+  parse_text(a, "use \"b.tok\"\nuse std::fmt;\nimport os, sys as s\n")
+  parse_text(a, "from foo.bar import baz\nimport {x} from \"react\"\n")
+  parse_text(a, "import \"side.css\";\nexport {z} from \"./z.js\";\n")
+  parse_text(a, "#include <stdio.h>\n#include \"local.h\"\n")
+  parse_text(a, "const y = require(\"./y.js\");\n")
+  parse_text(a, "import (\n\"fmt\"\n\"os\"\n)\n")
+  parse_text(a, "// import fake\nobj.require(\"no.js\")\n")
+  parse_text(a, "from Linux generates import stubs:\n")
+  if g_nedges != 12 { fails += 1; eprint("FAIL edge count\n") }
+  if !has_edge(a, "b.tok") { fails += 1; eprint("FAIL tok use\n") }
+  if !has_edge(a, "std::fmt") { fails += 1; eprint("FAIL rust use\n") }
+  if !has_edge(a, "os") || !has_edge(a, "sys") {
+    fails += 1; eprint("FAIL python import\n")
+  }
+  if !has_edge(a, "foo.bar") { fails += 1; eprint("FAIL from\n") }
+  if !has_edge(a, "react") { fails += 1; eprint("FAIL js from\n") }
+  if !has_edge(a, "stdio.h") || !has_edge(a, "local.h") {
+    fails += 1; eprint("FAIL include\n")
+  }
+  if !has_edge(a, "./y.js") { fails += 1; eprint("FAIL require\n") }
+  if !has_edge(a, "fmt") { fails += 1; eprint("FAIL go block\n") }
+  if has_edge(a, "fake") || has_edge(a, "no.js") {
+    fails += 1; eprint("FAIL comment/obj.require skipped\n")
+  }
+  reset_all()
+  a = add_file("a.tok")
+  parse_text(a, "import os\nimport os\n")
+  if g_nedges != 1 { fails += 1; eprint("FAIL dedup\n") }
+  reset_all()
+  a = add_file("src/a.tok")
+  b := add_file("src/b.tok")
+  c := add_file("src/c.tok")
+  parse_text(a, "use \"b.tok\"\n")
+  parse_text(b, "use \"c.tok\"\n")
+  parse_text(c, "use \"a.tok\"\n")
+  if detect_cycles() != 1 { fails += 1; eprint("FAIL cycle\n") }
+  reset_all()
+  a = add_file("src/a.tok")
+  b = add_file("lib/b.tok")
+  parse_text(a, "use \"../lib/b.tok\"\n")
+  parse_text(b, "use \"../src/a.tok\"\n")
+  if detect_cycles() != 1 { fails += 1; eprint("FAIL ../ cycle\n") }
+  reset_all()
+  a = add_file("a.tok")
+  b = add_file("b.tok")
+  parse_text(a, "use \"b.tok\"\n")
+  if detect_cycles() != 0 { fails += 1; eprint("FAIL acyclic\n") }
+  reset_all()
+  a = add_file("a.tok")
+  parse_text(a, "use \"a.tok\"\n")
+  if detect_cycles() != 1 { fails += 1; eprint("FAIL self cycle\n") }
+  if !eq(normalize("./src/../lib/b.tok", g_norm_a), "lib/b.tok") {
+    fails += 1; eprint("FAIL normalize\n")
+  }
+  g_emit = true
+  if fails == 0 { print("selftest: all passed\n"); ret 0 }
+  eprint("selftest: failures\n")
+  ret 1
+}
+fn main() -> i64 !io {
+  nfiles := 0
+  for i in 1..nargs() {
+    a := arg(i)
+    if eq(a, "--version") { print("tokdeps 0.2.0\n"); ret 0 }
+    if eq(a, "--help") || eq(a, "-h") { usage(); ret 0 }
+    if eq(a, "--selftest") { ret selftest() }
+    if len(a) > 1 && a[0] == '-' && a[1] == '-' {
+      usage()
+      ret 2
+    }
+    nfiles += 1
+  }
+  if nfiles == 0 { usage(); ret 2 }
+  reset_all()
+  status := 0
+  for i in 1..nargs() {
+    idx := add_file(arg(i))
+    if idx < 0 {
+      eprint("tokdeps: too many files\n")
+      ret 1
+    }
+    r := tryreadfile(arg(i))
+    match r {
+      Ok(text) => { parse_text(idx, text) }
+      Err(code) => {
+        eprint("tokdeps: cannot read ")
+        eprint(arg(i))
+        eprint("\n")
+        status = 1
+      }
+    }
+  }
+  for i in 0..g_nfiles {
+    shown := 0
+    for e in 0..g_nedges {
+      if g_e_from[e] == i {
+        print(file_path(i))
+        print(" -> ")
+        print(edge_target(e))
+        print("\n")
+        shown += 1
+      }
+    }
+    if shown == 0 {
+      print(file_path(i))
+      print(" -> (none)\n")
+    }
+  }
+  cycles := detect_cycles()
+  print("files: ")
+  print(g_nfiles)
+  print("\nedges: ")
+  print(g_nedges)
+  print("\ncycles: ")
+  print(cycles)
+  print("\n")
+  if cycles > 0 { status = 1 }
+  ret status
+}

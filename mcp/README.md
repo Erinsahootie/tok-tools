@@ -20,6 +20,8 @@ Written with the Python standard library only: no SDK, no
 | `tokjanitor` | Read-only disk/cache survey, tiny structured report | Where space went, without pages of `du`; never deletes |
 | `tokloop` | Attempt ledger / loop breaker, STOP receipt at 3 repeats | Debugging loops halt and summarise instead of burning tokens |
 | `tokweb` | Webpage HTML -> clean markdown + token saving | Read the article, not the nav/scripts/markup |
+| `tokfmt`/`toklint`/`tokdeps` | Format, lint, module graph+cycles | Clean code, tiny findings |
+| `tokbench`/`tokdoc`/`toksemdiff` | Benchmark, API docs, semantic diff | Numbers/API/review without raw output |
 | `tok_compile` | Tok source → RISC-V or x86-64 assembly | See exactly what Tok code becomes |
 | `tok_run` | Compile + run Tok natively, timeout, exit code | Verify Tok code instead of asserting it works |
 | `tok_reference` | Slice of the Tok-for-AI book by topic | Learn Tok on demand; the DO NOT EMIT list is load-bearing |
@@ -31,7 +33,7 @@ Needs Python 3, `clang`, and sibling checkouts:
 ```sh
 git clone https://github.com/Erinsahootie/tok-lang
 git clone https://github.com/Erinsahootie/tok-tools
-cd tok-tools && ./build.sh        # builds all ten Tok tools
+cd tok-tools && ./build.sh        # builds all sixteen Tok tools
 python3 mcp/tests/test_mcp.py     # protocol/tool checks
 ```
 

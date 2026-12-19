@@ -1,0 +1,525 @@
+// toksemdiff — semantic diff of two Tok files, in Tok.
+// Usage: toksemdiff [--json] OLD.tok NEW.tok
+// Compares top-level fn/struct/enum symbols by kind+name and
+// normalised signature (fn: up to the body brace; struct/enum:
+// whole brace body, so field/variant edits count), plus line,
+// word, byte and token-estimate counts. Body-only edits show
+// as unchanged symbols with moved counts — that is the point:
+// an AI sees what API changed without reading a line diff.
+// Heuristic line parser (column-0 declarations). Exit 0 no
+// symbol changes, 1 symbol changes, 2 usage/unreadable.
+
+g_json := false
+g_pool := alloc(u8, 16777216)
+g_pool_used := 0
+g_cap := 4096
+// side 0 = old, side 1 = new; index = side * g_cap + i
+g_kind := alloc(i64, 8192)
+g_name_off := alloc(i64, 8192)
+g_name_len := alloc(i64, 8192)
+g_sig_off := alloc(i64, 8192)
+g_sig_len := alloc(i64, 8192)
+g_nsym := alloc(i64, 2)
+g_matched := alloc(i64, 8192)
+g_pair := alloc(i64, 4096)
+g_sym_overflow := false
+g_line_off := alloc(i64, 262144)
+g_line_len := alloc(i64, 262144)
+g_nlines := 0
+g_scratch := alloc(u8, 65536)
+g_scratch_len := 0
+g_p_kind := 0
+g_p_name_lo := 0
+g_p_name_hi := 0
+g_p_end := 0
+g_added := 0
+g_removed := 0
+g_changed := 0
+g_unchanged := 0
+g_esc_buf := alloc(u8, 8192)
+
+fn eq(a:[]u8, b:[]u8) -> bool {
+  if len(a) != len(b) { ret false }
+  for i in 0..len(a) { if a[i] != b[i] { ret false } }
+  ret true
+}
+fn starts(a:[]u8, p:[]u8) -> bool {
+  if len(a) < len(p) { ret false }
+  ret eq(sub(a, 0, len(p)), p)
+}
+fn is_alpha(c:u8) -> bool {
+  ret (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+fn is_ident(c:u8) -> bool {
+  ret is_alpha(c) || (c >= '0' && c <= '9')
+}
+fn token_est(a:[]u8) -> i64 {
+  n := 0
+  i := 0
+  for i < len(a) {
+    c := a[i]
+    if is_ident(c) {
+      n += 1
+      for i < len(a) && is_ident(a[i]) { i += 1 }
+    } else if c == ' ' || c == 9 || c == 10 || c == 13 {
+      i += 1
+    } else { n += 1; i += 1 }
+  }
+  ret n
+}
+fn line_count(a:[]u8) -> i64 {
+  if len(a) == 0 { ret 0 }
+  n := 0
+  for i in 0..len(a) { if a[i] == 10 { n += 1 } }
+  if a[len(a) - 1] != 10 { n += 1 }
+  ret n
+}
+fn word_count(a:[]u8) -> i64 {
+  n := 0
+  i := 0
+  for i < len(a) {
+    if a[i] == ' ' || a[i] == 9 || a[i] == 10 || a[i] == 13 {
+      i += 1
+    } else {
+      n += 1
+      for i < len(a) && a[i] != ' ' && a[i] != 9 &&
+          a[i] != 10 && a[i] != 13 { i += 1 }
+    }
+  }
+  ret n
+}
+fn pool_copy(a:[]u8) -> i64 {
+  if g_pool_used + len(a) > len(g_pool) { ret -1 }
+  off := g_pool_used
+  for i in 0..len(a) { g_pool[off + i] = a[i] }
+  g_pool_used += len(a)
+  ret off
+}
+fn pool_str(off:i64, n:i64) -> []u8 {
+  ret sub(g_pool, off, off + n)
+}
+fn split_lines(data:[]u8) {
+  g_nlines = 0
+  i := 0
+  for i < len(data) && g_nlines < 262144 {
+    j := i
+    for j < len(data) && data[j] != 10 { j += 1 }
+    hi := j
+    if hi > i && data[hi - 1] == 13 { hi -= 1 }
+    g_line_off[g_nlines] = i
+    g_line_len[g_nlines] = hi - i
+    g_nlines += 1
+    i = j + 1
+  }
+}
+fn line_at(data:[]u8, i:i64) -> []u8 {
+  ret sub(data, g_line_off[i], g_line_off[i] + g_line_len[i])
+}
+fn trim(s:[]u8) -> []u8 {
+  lo := 0
+  hi := len(s)
+  for lo < hi && (s[lo] == ' ' || s[lo] == 9) { lo += 1 }
+  for hi > lo && (s[hi - 1] == ' ' || s[hi - 1] == 9) { hi -= 1 }
+  ret sub(s, lo, hi)
+}
+fn scratch_add(s:[]u8) {
+  // separate joined lines with one space (except before ) or ,)
+  first := 0
+  for first < len(s) && (s[first] == ' ' || s[first] == 9) { first += 1 }
+  if first < len(s) && g_scratch_len > 0 &&
+     g_scratch[g_scratch_len - 1] != ' ' &&
+     s[first] != ')' && s[first] != ',' &&
+     g_scratch_len < len(g_scratch) {
+    g_scratch[g_scratch_len] = ' '
+    g_scratch_len += 1
+  }
+  for i in 0..len(s) {
+    c := s[i]
+    if c == ' ' || c == 9 || c == 13 {
+      if g_scratch_len > 0 && g_scratch[g_scratch_len - 1] != ' ' &&
+         g_scratch_len < len(g_scratch) {
+        g_scratch[g_scratch_len] = ' '
+        g_scratch_len += 1
+      }
+    } else if g_scratch_len < len(g_scratch) {
+      g_scratch[g_scratch_len] = c
+      g_scratch_len += 1
+    }
+  }
+  for g_scratch_len > 0 && g_scratch[g_scratch_len - 1] == ' ' {
+    g_scratch_len -= 1
+  }
+}
+fn try_prefix(line:[]u8, pre:[]u8, kind:i64) -> bool {
+  if !starts(line, pre) { ret false }
+  lo := len(pre)
+  if lo >= len(line) || !is_alpha(line[lo]) { ret false }
+  hi := lo
+  for hi < len(line) && is_ident(line[hi]) { hi += 1 }
+  g_p_kind = kind
+  g_p_name_lo = lo
+  g_p_name_hi = hi
+  ret true
+}
+fn parse_symbol(line:[]u8) -> bool {
+  if try_prefix(line, "export fn ", 1) { ret true }
+  if try_prefix(line, "extern fn ", 1) { ret true }
+  if try_prefix(line, "fn ", 1) { ret true }
+  if try_prefix(line, "export struct ", 2) { ret true }
+  if try_prefix(line, "pub struct ", 2) { ret true }
+  if try_prefix(line, "struct ", 2) { ret true }
+  if try_prefix(line, "export enum ", 3) { ret true }
+  if try_prefix(line, "pub enum ", 3) { ret true }
+  if try_prefix(line, "enum ", 3) { ret true }
+  ret false
+}
+// Same signature rules as tokdoc: fn up to the body brace,
+// struct/enum whole brace body, whitespace normalised.
+fn build_sig(data:[]u8, at:i64) {
+  g_scratch_len = 0
+  g_p_end = at
+  if g_p_kind == 1 {
+    depth := 0
+    k := at
+    for k < g_nlines && k < at + 8 {
+      line := line_at(data, k)
+      brace := -1
+      for i in 0..len(line) {
+        if line[i] == '(' { depth += 1 }
+        if line[i] == ')' { depth -= 1 }
+        if line[i] == '{' && depth <= 0 && brace < 0 { brace = i }
+      }
+      if brace >= 0 {
+        scratch_add(sub(line, 0, brace))
+        g_p_end = k
+        ret;
+      }
+      scratch_add(line)
+      g_p_end = k
+      t := trim(line)
+      if depth > 0 { k += 1; continue }
+      if len(t) > 0 && t[len(t) - 1] == ',' { k += 1; continue }
+      ret;
+    }
+    ret;
+  }
+  depth := 0
+  seen := false
+  k := at
+  for k < g_nlines && k < at + 128 {
+    line := line_at(data, k)
+    for i in 0..len(line) {
+      if line[i] == '{' { depth += 1; seen = true }
+      if line[i] == '}' { depth -= 1 }
+    }
+    scratch_add(line)
+    g_p_end = k
+    if seen && depth <= 0 { ret; }
+    if !seen && k > at { ret; }
+    k += 1
+  }
+}
+fn parse_text(side:i64, data:[]u8) {
+  g_nsym[side] = 0
+  split_lines(data)
+  i := 0
+  for i < g_nlines {
+    line := line_at(data, i)
+    if parse_symbol(line) {
+      name := sub(line, g_p_name_lo, g_p_name_hi)
+      build_sig(data, i)
+      if g_nsym[side] >= g_cap {
+        g_sym_overflow = true
+      } else {
+        noff := pool_copy(name)
+        soff := pool_copy(sub(g_scratch, 0, g_scratch_len))
+        if noff < 0 || soff < 0 {
+          g_sym_overflow = true
+        } else {
+          idx := side * g_cap + g_nsym[side]
+          g_kind[idx] = g_p_kind
+          g_name_off[idx] = noff
+          g_name_len[idx] = len(name)
+          g_sig_off[idx] = soff
+          g_sig_len[idx] = g_scratch_len
+          g_nsym[side] += 1
+        }
+      }
+      i = g_p_end + 1
+      continue
+    }
+    i += 1
+  }
+}
+fn sym_name(idx:i64) -> []u8 {
+  ret pool_str(g_name_off[idx], g_name_len[idx])
+}
+fn sym_sig(idx:i64) -> []u8 {
+  ret pool_str(g_sig_off[idx], g_sig_len[idx])
+}
+// Match old symbols to new by kind+name (first unmatched wins,
+// so duplicate names pair off in order). Fills g_pair[old]=new
+// index or -1, g_matched over both sides, and the tallies.
+fn compare() {
+  for i in 0..8192 { g_matched[i] = 0 }
+  g_added = 0
+  g_removed = 0
+  g_changed = 0
+  g_unchanged = 0
+  for o in 0..g_nsym[0] {
+    g_pair[o] = -1
+    for n in 0..g_nsym[1] {
+      nidx := g_cap + n
+      if g_matched[nidx] != 0 { continue }
+      if g_kind[o] != g_kind[nidx] { continue }
+      if !eq(sym_name(o), sym_name(nidx)) { continue }
+      g_pair[o] = n
+      g_matched[o] = 1
+      g_matched[nidx] = 1
+      if eq(sym_sig(o), sym_sig(nidx)) {
+        g_unchanged += 1
+      } else {
+        g_changed += 1
+      }
+      break
+    }
+    if g_pair[o] < 0 { g_removed += 1 }
+  }
+  for n in 0..g_nsym[1] {
+    if g_matched[g_cap + n] == 0 { g_added += 1 }
+  }
+}
+fn json_escape(s:[]u8, out:[]u8) -> i64 {
+  digits := "0123456789abcdef"
+  n := 0
+  for i in 0..len(s) {
+    c := s[i]
+    if c == '"' { out[n] = '\\'; out[n + 1] = '"'; n += 2 }
+    else if c == '\\' { out[n] = '\\'; out[n + 1] = '\\'; n += 2 }
+    else if c == 10 { out[n] = '\\'; out[n + 1] = 'n'; n += 2 }
+    else if c == 13 { out[n] = '\\'; out[n + 1] = 'r'; n += 2 }
+    else if c == 9 { out[n] = '\\'; out[n + 1] = 't'; n += 2 }
+    else if c < 32 || c == 127 {
+      out[n] = '\\'; out[n + 1] = 'u'; out[n + 2] = '0'; out[n + 3] = '0'
+      out[n + 4] = digits[i64(c) / 16]
+      out[n + 5] = digits[i64(c) % 16]
+      n += 6
+    } else { out[n] = c; n += 1 }
+  }
+  ret n
+}
+fn print_json_str(s:[]u8) !io {
+  print("\"")
+  i := 0
+  for i < len(s) {
+    hi := i + 512
+    if hi > len(s) { hi = len(s) }
+    n := json_escape(sub(s, i, hi), g_esc_buf)
+    print(sub(g_esc_buf, 0, n))
+    i = hi
+  }
+  print("\"")
+}
+fn print_signed(n:i64) !io {
+  if n >= 0 { print("+") }
+  print(n)
+}
+fn print_counts(label:[]u8, path:[]u8, data:[]u8) !io {
+  print(label); print(": "); print(path)
+  print(" lines="); print(line_count(data))
+  print(" words="); print(word_count(data))
+  print(" bytes="); print(len(data))
+  print(" tokens~="); print(token_est(data))
+  print("\n")
+}
+// slices cross as (ptr,len), so 4 slice params would need 8
+// argument registers; report inputs ride in globals instead
+g_old_path := ""
+g_new_path := ""
+g_old_data := alloc(u8, 0)
+g_new_data := alloc(u8, 0)
+fn print_report() !io {
+  old_path := g_old_path
+  new_path := g_new_path
+  old_data := g_old_data
+  new_data := g_new_data
+  if g_json {
+    print("{\"old\":"); print_json_str(old_path)
+    print(",\"new\":"); print_json_str(new_path)
+    print(",\"old_lines\":"); print(line_count(old_data))
+    print(",\"new_lines\":"); print(line_count(new_data))
+    print(",\"old_words\":"); print(word_count(old_data))
+    print(",\"new_words\":"); print(word_count(new_data))
+    print(",\"old_bytes\":"); print(len(old_data))
+    print(",\"new_bytes\":"); print(len(new_data))
+    print(",\"old_tokens\":"); print(token_est(old_data))
+    print(",\"new_tokens\":"); print(token_est(new_data))
+    print(",\"added\":[")
+    shown := 0
+    for n in 0..g_nsym[1] {
+      if g_matched[g_cap + n] == 0 {
+        if shown > 0 { print(",") }
+        print_json_str(sym_sig(g_cap + n))
+        shown += 1
+      }
+    }
+    print("],\"removed\":[")
+    shown = 0
+    for o in 0..g_nsym[0] {
+      if g_pair[o] < 0 {
+        if shown > 0 { print(",") }
+        print_json_str(sym_sig(o))
+        shown += 1
+      }
+    }
+    print("],\"changed\":[")
+    shown = 0
+    for o in 0..g_nsym[0] {
+      if g_pair[o] >= 0 && !eq(sym_sig(o), sym_sig(g_cap + g_pair[o])) {
+        if shown > 0 { print(",") }
+        print("{\"name\":"); print_json_str(sym_name(o))
+        print(",\"old\":"); print_json_str(sym_sig(o))
+        print(",\"new\":"); print_json_str(sym_sig(g_cap + g_pair[o]))
+        print("}")
+        shown += 1
+      }
+    }
+    print("],\"unchanged\":"); print(g_unchanged)
+    print("}\n")
+    ret;
+  }
+  print("# toksemdiff\n")
+  print_counts("old", old_path, old_data)
+  print_counts("new", new_path, new_data)
+  print("delta: lines="); print_signed(line_count(new_data) - line_count(old_data))
+  print(" words="); print_signed(word_count(new_data) - word_count(old_data))
+  print(" bytes="); print_signed(len(new_data) - len(old_data))
+  print(" tokens~="); print_signed(token_est(new_data) - token_est(old_data))
+  print("\nsymbols: added="); print(g_added)
+  print(" removed="); print(g_removed)
+  print(" changed="); print(g_changed)
+  print(" unchanged="); print(g_unchanged); print("\n")
+  if g_added > 0 {
+    print("added:\n")
+    for n in 0..g_nsym[1] {
+      if g_matched[g_cap + n] == 0 {
+        print("+ "); print(sym_sig(g_cap + n)); print("\n")
+      }
+    }
+  }
+  if g_removed > 0 {
+    print("removed:\n")
+    for o in 0..g_nsym[0] {
+      if g_pair[o] < 0 {
+        print("- "); print(sym_sig(o)); print("\n")
+      }
+    }
+  }
+  if g_changed > 0 {
+    print("changed:\n")
+    for o in 0..g_nsym[0] {
+      if g_pair[o] >= 0 && !eq(sym_sig(o), sym_sig(g_cap + g_pair[o])) {
+        print("~ "); print(sym_name(o)); print("\n")
+        print("  - "); print(sym_sig(o)); print("\n")
+        print("  + "); print(sym_sig(g_cap + g_pair[o])); print("\n")
+      }
+    }
+  }
+  if g_sym_overflow {
+    print("(note: symbol/pool cap hit, comparison truncated)\n")
+  }
+}
+fn usage() !io {
+  eprint("usage: toksemdiff [--json] OLD.tok NEW.tok\n")
+  eprint("       toksemdiff --selftest | --help | --version\n")
+  eprint("Added/removed/changed fn/struct/enum signatures plus line,\n")
+  eprint("word, byte and token counts. Exit 0 no symbol changes,\n")
+  eprint("1 symbol changes, 2 usage/unreadable.\n")
+}
+fn selftest() -> i64 !io {
+  fails := 0
+  if line_count("a\nb\n") != 2 { fails += 1; eprint("FAIL line_count\n") }
+  if line_count("a\nb") != 2 { fails += 1; eprint("FAIL line_count open\n") }
+  if line_count("") != 0 { fails += 1; eprint("FAIL line_count empty\n") }
+  if word_count("  one two\nthree ") != 3 { fails += 1; eprint("FAIL word_count\n") }
+  if token_est("fn main() { ret 42 }") != 8 { fails += 1; eprint("FAIL token_est\n") }
+  old_src := "fn keep(x:i64) -> i64 {\n  ret x\n}\nfn gone() {\n}\nfn tweak(a:i64) -> i64 {\n  ret a\n}\nstruct Point { x:i64 }\n"
+  new_src := "fn keep(x:i64) -> i64 {\n  ret x + 0\n}\nfn tweak(a:i64, b:i64) -> i64 {\n  ret a + b\n}\nstruct Point { x:i64, y:i64 }\nfn fresh() -> bool {\n  ret true\n}\n"
+  g_pool_used = 0
+  g_sym_overflow = false
+  parse_text(0, old_src)
+  parse_text(1, new_src)
+  if g_nsym[0] != 4 || g_nsym[1] != 4 { fails += 1; eprint("FAIL nsym\n") }
+  compare()
+  if g_added != 1 { fails += 1; eprint("FAIL added\n") }
+  if g_removed != 1 { fails += 1; eprint("FAIL removed\n") }
+  if g_changed != 2 { fails += 1; eprint("FAIL changed\n") }
+  if g_unchanged != 1 { fails += 1; eprint("FAIL unchanged\n") }
+  // identical input: no changes at all
+  g_pool_used = 0
+  parse_text(0, old_src)
+  parse_text(1, old_src)
+  compare()
+  if g_added + g_removed + g_changed != 0 || g_unchanged != 4 {
+    fails += 1; eprint("FAIL identical\n")
+  }
+  // whitespace-only signature reformat is not a change
+  g_pool_used = 0
+  parse_text(0, "fn f(a:i64) -> i64 {\n  ret a\n}\n")
+  parse_text(1, "fn f(a:i64)   ->   i64 {\n  ret a\n}\n")
+  compare()
+  if g_changed != 0 || g_unchanged != 1 { fails += 1; eprint("FAIL reformat\n") }
+  if fails == 0 { print("selftest: all passed\n"); ret 0 }
+  eprint("selftest: failures\n")
+  ret 1
+}
+fn main() -> i64 !io {
+  paths := alloc(i64, 2)
+  npaths := 0
+  i := 1
+  for i < nargs() {
+    a := arg(i)
+    if eq(a, "--version") { print("toksemdiff 0.2.0\n"); ret 0 }
+    else if eq(a, "--help") || eq(a, "-h") { usage(); ret 0 }
+    else if eq(a, "--selftest") { ret selftest() }
+    else if eq(a, "--json") { g_json = true; i += 1 }
+    else if starts(a, "--") {
+      eprint("toksemdiff: unknown option "); eprint(a); eprint("\n")
+      usage(); ret 2
+    } else {
+      if npaths >= 2 { usage(); ret 2 }
+      paths[npaths] = i
+      npaths += 1
+      i += 1
+    }
+  }
+  if npaths != 2 { usage(); ret 2 }
+  old_data := alloc(u8, 0)
+  new_data := alloc(u8, 0)
+  r0 := tryreadfile(arg(paths[0]))
+  match r0 {
+    Ok(text) => { old_data = text }
+    Err(code) => {
+      eprint("toksemdiff: cannot read "); eprint(arg(paths[0])); eprint("\n")
+      ret 2
+    }
+  }
+  r1 := tryreadfile(arg(paths[1]))
+  match r1 {
+    Ok(text) => { new_data = text }
+    Err(code) => {
+      eprint("toksemdiff: cannot read "); eprint(arg(paths[1])); eprint("\n")
+      ret 2
+    }
+  }
+  parse_text(0, old_data)
+  parse_text(1, new_data)
+  compare()
+  g_old_path = arg(paths[0])
+  g_new_path = arg(paths[1])
+  g_old_data = old_data
+  g_new_data = new_data
+  print_report()
+  if g_added + g_removed + g_changed > 0 { ret 1 }
+  ret 0
+}

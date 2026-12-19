@@ -6,6 +6,9 @@ the whole Tok family, recorded in `VERSION`. Full family
 changelog: tok-lang `CHANGELOG.md`.
 
 ## Unreleased
+- Six new tools (16 total, MCP 19): tokfmt, toklint, tokdeps,
+  tokbench, tokdoc, toksemdiff — all Tok, --selftest each,
+  MCP handlers/schemas/tests, dogfooded (see README proof).
 
 - tokjanitor summarised special dirs (default; `--full` / MCP
   `full: true` = legacy full-detail walk): topmost

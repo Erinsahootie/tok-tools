@@ -1,0 +1,321 @@
+// tokbench — run a command N times, report timing stats, in Tok.
+// Usage: tokbench [--runs N] [--warmup N] [--json]
+//                 [--show-output] -- command args...
+// Fork/execvp per run (no shell), CLOCK_MONOTONIC around
+// fork+wait, child stdout/stderr to /dev/null unless
+// --show-output. One-screen receipt: runs, min/median/max/mean
+// ms, and exit-code tally, so an AI can judge a speedup without
+// a page of timing noise. Exit: 0 if every run exited 0, else
+// the first non-zero exit (128+signal); usage errors exit 2.
+extern fn fork() -> i32 !io
+extern fn execvp(file:i64, argv:i64) -> i32 !io
+extern fn dup2(oldfd:i32, newfd:i32) -> i32 !io
+extern fn close(fd:i32) -> i32 !io
+extern fn open(path:i64, flags:i32) -> i32 !io
+extern fn waitpid(pid:i32, status:i64, options:i32) -> i32 !io
+extern fn _exit(code:i32) !io
+extern fn clock_gettime(clk:i32, ts:i64) -> i32 !io
+
+g_runs := 5
+g_warmup := 0
+g_json := false
+g_show := false
+g_cmd_start := 0
+g_parse_ok := false
+g_times := alloc(i64, 10000)
+g_exits := alloc(i64, 10000)
+g_sorted := alloc(i64, 10000)
+g_now_sec := 0
+g_now_nsec := 0
+g_min_us := 0
+g_med_us := 0
+g_max_us := 0
+g_mean_us := 0
+g_total_us := 0
+g_first_bad := 0
+g_esc_buf := alloc(u8, 8192)
+
+fn eq(a:[]u8, b:[]u8) -> bool {
+  if len(a) != len(b) { ret false }
+  for i in 0..len(a) { if a[i] != b[i] { ret false } }
+  ret true
+}
+fn starts(a:[]u8, p:[]u8) -> bool {
+  if len(a) < len(p) { ret false }
+  ret eq(sub(a, 0, len(p)), p)
+}
+fn is_digit(c:u8) -> bool { ret c >= '0' && c <= '9' }
+fn parse_i64(a:[]u8) -> i64 {
+  g_parse_ok = false
+  if len(a) == 0 { ret 0 }
+  n := 0
+  for i in 0..len(a) {
+    if !is_digit(a[i]) { ret 0 }
+    n = n * 10 + i64(a[i] - '0')
+    if n > 100000000 { ret 0 }
+  }
+  g_parse_ok = true
+  ret n
+}
+fn stat_field(st:[]u8, off:i64, bytes:i64) -> i64 {
+  v := 0
+  mult := 1
+  for i in 0..bytes {
+    v += i64(st[off + i]) * mult
+    mult *= 256
+  }
+  ret v
+}
+fn read_clock() !io {
+  ts := alloc(u8, 16)
+  clock_gettime(1, addr(ts))
+  g_now_sec = stat_field(ts, 0, 8)
+  g_now_nsec = stat_field(ts, 8, 8)
+}
+// Insertion sort: runs are capped at 10000 and timings are
+// near-random, so this is plenty and keeps the tool tiny.
+fn sort_times(n:i64) {
+  for i in 0..n { g_sorted[i] = g_times[i] }
+  for i in 1..n {
+    v := g_sorted[i]
+    j := i - 1
+    for j >= 0 && g_sorted[j] > v {
+      g_sorted[j + 1] = g_sorted[j]
+      j -= 1
+    }
+    g_sorted[j + 1] = v
+  }
+}
+fn compute_stats(n:i64) {
+  sort_times(n)
+  g_min_us = g_sorted[0]
+  g_max_us = g_sorted[n - 1]
+  if n % 2 == 1 {
+    g_med_us = g_sorted[n / 2]
+  } else {
+    g_med_us = (g_sorted[n / 2 - 1] + g_sorted[n / 2]) / 2
+  }
+  g_total_us = 0
+  for i in 0..n { g_total_us += g_times[i] }
+  g_mean_us = g_total_us / n
+  g_first_bad = 0
+  for i in 0..n {
+    if g_first_bad == 0 && g_exits[i] != 0 { g_first_bad = g_exits[i] }
+  }
+}
+// microseconds -> "12.345" ms
+fn print_ms(us:i64) !io {
+  print(us / 1000)
+  print(".")
+  frac := us % 1000
+  if frac < 100 { print("0") }
+  if frac < 10 { print("0") }
+  print(frac)
+}
+fn json_escape(s:[]u8, out:[]u8) -> i64 {
+  digits := "0123456789abcdef"
+  n := 0
+  for i in 0..len(s) {
+    c := s[i]
+    if c == '"' { out[n] = '\\'; out[n + 1] = '"'; n += 2 }
+    else if c == '\\' { out[n] = '\\'; out[n + 1] = '\\'; n += 2 }
+    else if c == 10 { out[n] = '\\'; out[n + 1] = 'n'; n += 2 }
+    else if c == 13 { out[n] = '\\'; out[n + 1] = 'r'; n += 2 }
+    else if c == 9 { out[n] = '\\'; out[n + 1] = 't'; n += 2 }
+    else if c < 32 || c == 127 {
+      out[n] = '\\'; out[n + 1] = 'u'; out[n + 2] = '0'; out[n + 3] = '0'
+      out[n + 4] = digits[i64(c) / 16]
+      out[n + 5] = digits[i64(c) % 16]
+      n += 6
+    } else { out[n] = c; n += 1 }
+  }
+  ret n
+}
+fn print_json_str(s:[]u8) !io {
+  print("\"")
+  i := 0
+  for i < len(s) {
+    hi := i + 512
+    if hi > len(s) { hi = len(s) }
+    n := json_escape(sub(s, i, hi), g_esc_buf)
+    print(sub(g_esc_buf, 0, n))
+    i = hi
+  }
+  print("\"")
+}
+// One run; returns exit code (128+signal, 127 if exec fails),
+// elapsed microseconds in g_last_us.
+g_last_us := 0
+fn run_once(argv:[]i64) -> i64 !io {
+  read_clock()
+  start_sec := g_now_sec
+  start_nsec := g_now_nsec
+  pid := fork()
+  if pid < 0 { ret 127 }
+  if pid == 0 {
+    if !g_show {
+      devnull := alloc(u8, 10)
+      src := "/dev/null"
+      for i in 0..9 { devnull[i] = src[i] }
+      devnull[9] = 0
+      fd := open(addr(devnull), 1)
+      if fd >= 0 {
+        dup2(fd, 1)
+        dup2(fd, 2)
+        if fd > 2 { close(fd) }
+      }
+    }
+    execvp(argv[0], addr(argv))
+    _exit(127)
+    ret 127
+  }
+  status := alloc(i32, 1)
+  wp := waitpid(pid, addr(status), 0)
+  tries := 0
+  for wp < 0 && tries < 1000 {
+    wp = waitpid(pid, addr(status), 0)
+    tries += 1
+  }
+  read_clock()
+  g_last_us = ((g_now_sec - start_sec) * 1000000000 +
+               (g_now_nsec - start_nsec)) / 1000
+  if g_last_us < 0 { g_last_us = 0 }
+  st := i64(status[0])
+  low := st % 128
+  if low == 0 { ret (st / 256) % 256 }
+  ret 128 + low
+}
+fn print_exits() !io {
+  // distinct exit codes with counts, in first-seen order
+  shown := 0
+  for i in 0..g_runs {
+    seen := false
+    for j in 0..i { if g_exits[j] == g_exits[i] { seen = true } }
+    if seen { continue }
+    cnt := 0
+    for j in 0..g_runs { if g_exits[j] == g_exits[i] { cnt += 1 } }
+    if shown > 0 { print(",") }
+    print(g_exits[i]); print("x"); print(cnt)
+    shown += 1
+  }
+}
+fn print_receipt() !io {
+  if g_json {
+    print("{\"cmd\":[")
+    for i in g_cmd_start..nargs() {
+      if i > g_cmd_start { print(",") }
+      print_json_str(arg(i))
+    }
+    print("],\"runs\":"); print(g_runs)
+    print(",\"warmup\":"); print(g_warmup)
+    print(",\"min_ms\":"); print_ms(g_min_us)
+    print(",\"median_ms\":"); print_ms(g_med_us)
+    print(",\"max_ms\":"); print_ms(g_max_us)
+    print(",\"mean_ms\":"); print_ms(g_mean_us)
+    print(",\"total_ms\":"); print_ms(g_total_us)
+    print(",\"exits\":[")
+    for i in 0..g_runs {
+      if i > 0 { print(",") }
+      print(g_exits[i])
+    }
+    print("]}\n")
+    ret;
+  }
+  print("# tokbench\ncmd:")
+  for i in g_cmd_start..nargs() { print(" "); print(arg(i)) }
+  print("\nruns: "); print(g_runs)
+  print("  warmup: "); print(g_warmup)
+  print("\nmin_ms: "); print_ms(g_min_us)
+  print("  median_ms: "); print_ms(g_med_us)
+  print("  max_ms: "); print_ms(g_max_us)
+  print("  mean_ms: "); print_ms(g_mean_us)
+  print("  total_ms: "); print_ms(g_total_us)
+  print("\nexits: "); print_exits(); print("\n")
+}
+fn usage() !io {
+  eprint("usage: tokbench [--runs N] [--warmup N] [--json] [--show-output] -- command args...\n")
+  eprint("       tokbench --selftest | --help | --version\n")
+  eprint("Runs the command (no shell) N times (default 5, max 10000) after\n")
+  eprint("warmup runs, child output discarded unless --show-output, and\n")
+  eprint("prints min/median/max/mean ms plus an exit-code tally.\n")
+  eprint("Exit 0 if every run exited 0, else first non-zero exit; usage 2.\n")
+}
+fn selftest() -> i64 !io {
+  fails := 0
+  if parse_i64("42") != 42 || !g_parse_ok { fails += 1; eprint("FAIL parse\n") }
+  parse_i64("4x")
+  if g_parse_ok { fails += 1; eprint("FAIL parse junk\n") }
+  if !starts("--runs=9", "--runs=") { fails += 1; eprint("FAIL starts\n") }
+  g_times[0] = 3000; g_times[1] = 1000; g_times[2] = 2000; g_times[3] = 4000
+  g_exits[0] = 0; g_exits[1] = 0; g_exits[2] = 3; g_exits[3] = 0
+  compute_stats(4)
+  if g_min_us != 1000 || g_max_us != 4000 { fails += 1; eprint("FAIL minmax\n") }
+  if g_med_us != 2500 { fails += 1; eprint("FAIL median even\n") }
+  if g_mean_us != 2500 || g_total_us != 10000 { fails += 1; eprint("FAIL mean\n") }
+  if g_first_bad != 3 { fails += 1; eprint("FAIL first_bad\n") }
+  if g_sorted[0] != 1000 || g_sorted[3] != 4000 { fails += 1; eprint("FAIL sort\n") }
+  g_times[0] = 9000; g_times[1] = 1000; g_times[2] = 5000
+  g_exits[0] = 0; g_exits[1] = 0; g_exits[2] = 0
+  compute_stats(3)
+  if g_med_us != 5000 || g_mean_us != 5000 { fails += 1; eprint("FAIL median odd\n") }
+  if g_first_bad != 0 { fails += 1; eprint("FAIL first_bad none\n") }
+  raw := alloc(u8, 4)
+  raw[0] = 'a'; raw[1] = '"'; raw[2] = 10; raw[3] = 1
+  en := json_escape(raw, g_esc_buf)
+  if en != 11 { fails += 1; eprint("FAIL json escape len\n") }
+  if fails == 0 { print("selftest: all passed\n"); ret 0 }
+  eprint("selftest: failures\n")
+  ret 1
+}
+fn main() -> i64 !io {
+  i := 1
+  for i < nargs() {
+    a := arg(i)
+    if eq(a, "--") { g_cmd_start = i + 1; break }
+    else if eq(a, "--version") { print("tokbench 0.2.0\n"); ret 0 }
+    else if eq(a, "--help") || eq(a, "-h") { usage(); ret 0 }
+    else if eq(a, "--selftest") { ret selftest() }
+    else if eq(a, "--json") { g_json = true; i += 1 }
+    else if eq(a, "--show-output") { g_show = true; i += 1 }
+    else if eq(a, "--runs") || eq(a, "--warmup") {
+      if i + 1 >= nargs() { usage(); ret 2 }
+      v := parse_i64(arg(i + 1))
+      if !g_parse_ok { usage(); ret 2 }
+      if eq(a, "--runs") { g_runs = v } else { g_warmup = v }
+      i += 2
+    } else if starts(a, "--runs=") || starts(a, "--warmup=") {
+      eqpos := 7
+      if starts(a, "--warmup=") { eqpos = 9 }
+      v := parse_i64(sub(a, eqpos, len(a)))
+      if !g_parse_ok { usage(); ret 2 }
+      if starts(a, "--runs=") { g_runs = v } else { g_warmup = v }
+      i += 1
+    } else if starts(a, "--") {
+      eprint("tokbench: unknown option "); eprint(a); eprint("\n")
+      usage(); ret 2
+    } else { g_cmd_start = i; break }
+  }
+  if g_cmd_start == 0 || g_cmd_start >= nargs() { usage(); ret 2 }
+  if g_runs < 1 || g_runs > 10000 || g_warmup > 10000 {
+    eprint("tokbench: --runs must be 1..10000, --warmup 0..10000\n")
+    ret 2
+  }
+  ncmd := nargs() - g_cmd_start
+  argv := alloc(i64, ncmd + 1)
+  for k in 0..ncmd {
+    a := arg(g_cmd_start + k)
+    buf := alloc(u8, len(a) + 1)
+    for j in 0..len(a) { buf[j] = a[j] }
+    buf[len(a)] = 0
+    argv[k] = addr(buf)
+  }
+  argv[ncmd] = 0
+  for k in 0..g_warmup { run_once(argv) }
+  for k in 0..g_runs {
+    g_exits[k] = run_once(argv)
+    g_times[k] = g_last_us
+  }
+  compute_stats(g_runs)
+  print_receipt()
+  ret g_first_bad
+}

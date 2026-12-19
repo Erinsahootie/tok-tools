@@ -1,0 +1,484 @@
+// tokdoc — Tok source -> tiny API docs for AI readers, in Tok.
+// Usage: tokdoc [--llms] FILE.tok [FILE.tok...]
+// Extracts the file-header comment, each top-level fn/struct/
+// enum signature, and the contiguous // doc block directly
+// above it. Bodies never enter context. Default output is
+// markdown; --llms is one plain line per symbol (llms.txt
+// style). Header reports source vs output token estimates.
+// Heuristic line parser: top-level declarations at column 0,
+// braces in strings/comments inside a signature can confuse
+// it. Exit 0 ok, 1 unreadable file, 2 usage.
+
+g_llms := false
+g_out := alloc(u8, 16777216)
+g_out_len := 0
+g_out_overflow := false
+g_pool := alloc(u8, 8388608)
+g_pool_used := 0
+g_cap := 8192
+g_kind := alloc(i64, 8192)
+g_name_off := alloc(i64, 8192)
+g_name_len := alloc(i64, 8192)
+g_sig_off := alloc(i64, 8192)
+g_sig_len := alloc(i64, 8192)
+g_doc_off := alloc(i64, 8192)
+g_doc_len := alloc(i64, 8192)
+g_nsym := 0
+g_sym_overflow := false
+g_intro_off := 0
+g_intro_len := 0
+g_line_off := alloc(i64, 262144)
+g_line_len := alloc(i64, 262144)
+g_nlines := 0
+g_scratch := alloc(u8, 65536)
+g_scratch_len := 0
+g_p_kind := 0
+g_p_name_lo := 0
+g_p_name_hi := 0
+g_p_end := 0
+g_pending := alloc(u8, 65536)
+g_pending_len := 0
+
+fn eq(a:[]u8, b:[]u8) -> bool {
+  if len(a) != len(b) { ret false }
+  for i in 0..len(a) { if a[i] != b[i] { ret false } }
+  ret true
+}
+fn starts(a:[]u8, p:[]u8) -> bool {
+  if len(a) < len(p) { ret false }
+  ret eq(sub(a, 0, len(p)), p)
+}
+fn is_alpha(c:u8) -> bool {
+  ret (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+fn is_ident(c:u8) -> bool {
+  ret is_alpha(c) || (c >= '0' && c <= '9')
+}
+// Token estimate: one per identifier/number run, one per
+// punctuation byte, whitespace free (same as tokproof).
+fn token_est(a:[]u8) -> i64 {
+  n := 0
+  i := 0
+  for i < len(a) {
+    c := a[i]
+    if is_ident(c) {
+      n += 1
+      for i < len(a) && is_ident(a[i]) { i += 1 }
+    } else if c == ' ' || c == 9 || c == 10 || c == 13 {
+      i += 1
+    } else { n += 1; i += 1 }
+  }
+  ret n
+}
+fn out_c(c:u8) {
+  if g_out_len < len(g_out) {
+    g_out[g_out_len] = c
+    g_out_len += 1
+  } else { g_out_overflow = true }
+}
+fn out_s(s:[]u8) { for c in s { out_c(c) } }
+fn out_n(n:i64) {
+  if n < 0 { out_c('-'); n = 0 - n }
+  buf := alloc(u8, 24)
+  k := 0
+  if n == 0 { out_c('0'); ret; }
+  for n > 0 { buf[k] = u8(48 + n % 10); k += 1; n = n / 10 }
+  for k > 0 { k -= 1; out_c(buf[k]) }
+}
+fn pool_copy(a:[]u8) -> i64 {
+  if g_pool_used + len(a) > len(g_pool) { ret -1 }
+  off := g_pool_used
+  for i in 0..len(a) { g_pool[off + i] = a[i] }
+  g_pool_used += len(a)
+  ret off
+}
+fn pool_str(off:i64, n:i64) -> []u8 {
+  ret sub(g_pool, off, off + n)
+}
+fn split_lines(data:[]u8) {
+  g_nlines = 0
+  i := 0
+  for i < len(data) && g_nlines < 262144 {
+    j := i
+    for j < len(data) && data[j] != 10 { j += 1 }
+    hi := j
+    if hi > i && data[hi - 1] == 13 { hi -= 1 }
+    g_line_off[g_nlines] = i
+    g_line_len[g_nlines] = hi - i
+    g_nlines += 1
+    i = j + 1
+  }
+}
+fn line_at(data:[]u8, i:i64) -> []u8 {
+  ret sub(data, g_line_off[i], g_line_off[i] + g_line_len[i])
+}
+fn trim(s:[]u8) -> []u8 {
+  lo := 0
+  hi := len(s)
+  for lo < hi && (s[lo] == ' ' || s[lo] == 9) { lo += 1 }
+  for hi > lo && (s[hi - 1] == ' ' || s[hi - 1] == 9) { hi -= 1 }
+  ret sub(s, lo, hi)
+}
+// Append s to scratch with whitespace collapsed to single
+// spaces, no leading/trailing space.
+fn scratch_add(s:[]u8) {
+  // separate joined lines with one space (except before ) or ,)
+  first := 0
+  for first < len(s) && (s[first] == ' ' || s[first] == 9) { first += 1 }
+  if first < len(s) && g_scratch_len > 0 &&
+     g_scratch[g_scratch_len - 1] != ' ' &&
+     s[first] != ')' && s[first] != ',' &&
+     g_scratch_len < len(g_scratch) {
+    g_scratch[g_scratch_len] = ' '
+    g_scratch_len += 1
+  }
+  for i in 0..len(s) {
+    c := s[i]
+    if c == ' ' || c == 9 || c == 13 {
+      if g_scratch_len > 0 && g_scratch[g_scratch_len - 1] != ' ' &&
+         g_scratch_len < len(g_scratch) {
+        g_scratch[g_scratch_len] = ' '
+        g_scratch_len += 1
+      }
+    } else if g_scratch_len < len(g_scratch) {
+      g_scratch[g_scratch_len] = c
+      g_scratch_len += 1
+    }
+  }
+  for g_scratch_len > 0 && g_scratch[g_scratch_len - 1] == ' ' {
+    g_scratch_len -= 1
+  }
+}
+// Try a declaration prefix; on match set g_p_* and return true.
+fn try_prefix(line:[]u8, pre:[]u8, kind:i64) -> bool {
+  if !starts(line, pre) { ret false }
+  lo := len(pre)
+  if lo >= len(line) || !is_alpha(line[lo]) { ret false }
+  hi := lo
+  for hi < len(line) && is_ident(line[hi]) { hi += 1 }
+  g_p_kind = kind
+  g_p_name_lo = lo
+  g_p_name_hi = hi
+  ret true
+}
+fn parse_symbol(line:[]u8) -> bool {
+  if try_prefix(line, "export fn ", 1) { ret true }
+  if try_prefix(line, "extern fn ", 1) { ret true }
+  if try_prefix(line, "fn ", 1) { ret true }
+  if try_prefix(line, "export struct ", 2) { ret true }
+  if try_prefix(line, "pub struct ", 2) { ret true }
+  if try_prefix(line, "struct ", 2) { ret true }
+  if try_prefix(line, "export enum ", 3) { ret true }
+  if try_prefix(line, "pub enum ", 3) { ret true }
+  if try_prefix(line, "enum ", 3) { ret true }
+  ret false
+}
+// Build the normalised signature for the symbol starting at
+// line `at` into scratch; g_p_end = last line consumed.
+// fn: up to the body brace (extern/wrapped sigs included).
+// struct/enum: whole brace body, so fields/variants show.
+fn build_sig(data:[]u8, at:i64) {
+  g_scratch_len = 0
+  g_p_end = at
+  if g_p_kind == 1 {
+    depth := 0
+    k := at
+    for k < g_nlines && k < at + 8 {
+      line := line_at(data, k)
+      brace := -1
+      for i in 0..len(line) {
+        if line[i] == '(' { depth += 1 }
+        if line[i] == ')' { depth -= 1 }
+        if line[i] == '{' && depth <= 0 && brace < 0 { brace = i }
+      }
+      if brace >= 0 {
+        scratch_add(sub(line, 0, brace))
+        g_p_end = k
+        ret;
+      }
+      scratch_add(line)
+      g_p_end = k
+      t := trim(line)
+      if depth > 0 { k += 1; continue }
+      if len(t) > 0 && t[len(t) - 1] == ',' { k += 1; continue }
+      ret;
+    }
+    ret;
+  }
+  depth := 0
+  seen := false
+  k := at
+  for k < g_nlines && k < at + 128 {
+    line := line_at(data, k)
+    for i in 0..len(line) {
+      if line[i] == '{' { depth += 1; seen = true }
+      if line[i] == '}' { depth -= 1 }
+    }
+    scratch_add(line)
+    g_p_end = k
+    if seen && depth <= 0 { ret; }
+    if !seen && k > at { ret; }
+    k += 1
+  }
+}
+fn pending_add(text:[]u8) {
+  if g_pending_len > 0 && g_pending_len < len(g_pending) {
+    g_pending[g_pending_len] = 10
+    g_pending_len += 1
+  }
+  for i in 0..len(text) {
+    if g_pending_len < len(g_pending) {
+      g_pending[g_pending_len] = text[i]
+      g_pending_len += 1
+    }
+  }
+}
+// Doc text of a // line: strip // and one following space.
+fn doc_text(line:[]u8) -> []u8 {
+  s := sub(line, 2, len(line))
+  if len(s) > 0 && s[0] == ' ' { s = sub(s, 1, len(s)) }
+  ret s
+}
+fn is_divider(line:[]u8) -> bool {
+  ret starts(line, "// ----") || starts(line, "// ====") ||
+      starts(line, "// ****")
+}
+fn add_symbol(data:[]u8, at:i64) {
+  line := line_at(data, at)
+  name := sub(line, g_p_name_lo, g_p_name_hi)
+  build_sig(data, at)
+  if g_nsym >= g_cap { g_sym_overflow = true; ret; }
+  noff := pool_copy(name)
+  soff := pool_copy(sub(g_scratch, 0, g_scratch_len))
+  doff := pool_copy(sub(g_pending, 0, g_pending_len))
+  if noff < 0 || soff < 0 || doff < 0 {
+    g_sym_overflow = true
+    ret;
+  }
+  g_kind[g_nsym] = g_p_kind
+  g_name_off[g_nsym] = noff
+  g_name_len[g_nsym] = len(name)
+  g_sig_off[g_nsym] = soff
+  g_sig_len[g_nsym] = g_scratch_len
+  g_doc_off[g_nsym] = doff
+  g_doc_len[g_nsym] = g_pending_len
+  g_nsym += 1
+}
+// Parse one file's text into intro + symbol arrays.
+fn parse_text(data:[]u8) {
+  g_nsym = 0
+  g_pool_used = 0
+  g_sym_overflow = false
+  g_intro_off = 0
+  g_intro_len = 0
+  g_pending_len = 0
+  split_lines(data)
+  intro_open := true
+  intro_started := false
+  i := 0
+  for i < g_nlines {
+    line := line_at(data, i)
+    if starts(line, "//") && !is_divider(line) {
+      if intro_open {
+        intro_started = true
+        pending_add(doc_text(line))
+      } else {
+        pending_add(doc_text(line))
+      }
+      i += 1
+      continue
+    }
+    if len(trim(line)) == 0 {
+      if intro_open && intro_started {
+        // header block ends at the first blank line
+        g_intro_off = pool_copy(sub(g_pending, 0, g_pending_len))
+        g_intro_len = g_pending_len
+        if g_intro_off < 0 { g_intro_off = 0; g_intro_len = 0 }
+        g_pending_len = 0
+        intro_open = false
+      } else if !intro_open {
+        g_pending_len = 0
+      }
+      i += 1
+      continue
+    }
+    if intro_open {
+      // header ran straight into code: it is the intro, not
+      // the first symbol's doc
+      if intro_started {
+        g_intro_off = pool_copy(sub(g_pending, 0, g_pending_len))
+        g_intro_len = g_pending_len
+        if g_intro_off < 0 { g_intro_off = 0; g_intro_len = 0 }
+        g_pending_len = 0
+      }
+      intro_open = false
+    }
+    if parse_symbol(line) {
+      add_symbol(data, i)
+      g_pending_len = 0
+      i = g_p_end + 1
+      continue
+    }
+    g_pending_len = 0
+    i += 1
+  }
+}
+fn kind_name(k:i64) -> []u8 {
+  if k == 2 { ret "struct" }
+  if k == 3 { ret "enum" }
+  ret "fn"
+}
+fn emit_file(path:[]u8, data:[]u8) {
+  parse_text(data)
+  if g_llms {
+    out_s("# "); out_s(path)
+    out_s(" (source tokens~="); out_n(token_est(data))
+    out_s(", symbols="); out_n(g_nsym); out_s(")\n")
+    if g_intro_len > 0 {
+      intro := pool_str(g_intro_off, g_intro_len)
+      for i in 0..len(intro) {
+        if intro[i] == 10 { out_c(' ') } else { out_c(intro[i]) }
+      }
+      out_s("\n")
+    }
+    for s in 0..g_nsym {
+      out_s(pool_str(g_sig_off[s], g_sig_len[s]))
+      if g_doc_len[s] > 0 {
+        out_s(" -- ")
+        doc := pool_str(g_doc_off[s], g_doc_len[s])
+        for i in 0..len(doc) {
+          if doc[i] == 10 { out_c(' ') } else { out_c(doc[i]) }
+        }
+      }
+      out_s("\n")
+    }
+  } else {
+    out_s("## "); out_s(path); out_s("\n\n")
+    out_s("source tokens~="); out_n(token_est(data))
+    out_s(" symbols="); out_n(g_nsym); out_s("\n")
+    if g_intro_len > 0 {
+      out_s("\n")
+      out_s(pool_str(g_intro_off, g_intro_len))
+      out_s("\n")
+    }
+    for s in 0..g_nsym {
+      out_s("\n- `")
+      out_s(pool_str(g_sig_off[s], g_sig_len[s]))
+      out_s("`\n")
+      if g_doc_len[s] > 0 {
+        doc := pool_str(g_doc_off[s], g_doc_len[s])
+        out_s("  ")
+        for i in 0..len(doc) {
+          out_c(doc[i])
+          if doc[i] == 10 { out_s("  ") }
+        }
+        out_s("\n")
+      }
+    }
+  }
+  if g_sym_overflow {
+    out_s("(note: symbol/pool cap hit, list truncated)\n")
+  }
+  out_s("\n")
+}
+fn usage() !io {
+  eprint("usage: tokdoc [--llms] FILE.tok [FILE.tok...]\n")
+  eprint("       tokdoc --selftest | --help | --version\n")
+  eprint("Prints file-header comment + fn/struct/enum signatures with\n")
+  eprint("their // doc blocks as markdown (or one line per symbol with\n")
+  eprint("--llms), plus source/output token estimates. Exit 1 unreadable,\n")
+  eprint("2 usage.\n")
+}
+fn selftest() -> i64 !io {
+  fails := 0
+  if token_est("fn main() { ret 42 }") != 8 { fails += 1; eprint("FAIL token_est\n") }
+  if !eq(doc_text("// hello"), "hello") { fails += 1; eprint("FAIL doc_text\n") }
+  if !eq(doc_text("//hello"), "hello") { fails += 1; eprint("FAIL doc_text tight\n") }
+  src := "// Demo module.\n// Does things.\n\n// Adds one.\nfn inc(x:i64) -> i64 {\n  ret x + 1\n}\nstruct Point { x:i64, y:i64 }\n// A shape.\nenum Shape {\n  Circle(i64),\n  Empty\n}\nextern fn fork() -> i32 !io\nfn undocumented() {\n}\n"
+  parse_text(src)
+  if g_nsym != 5 { fails += 1; eprint("FAIL nsym\n") }
+  if !eq(pool_str(g_intro_off, g_intro_len), "Demo module.\nDoes things.") {
+    fails += 1; eprint("FAIL intro\n")
+  }
+  if g_nsym >= 5 {
+    if !eq(pool_str(g_name_off[0], g_name_len[0]), "inc") { fails += 1; eprint("FAIL name inc\n") }
+    if !eq(pool_str(g_sig_off[0], g_sig_len[0]), "fn inc(x:i64) -> i64") { fails += 1; eprint("FAIL sig inc\n") }
+    if !eq(pool_str(g_doc_off[0], g_doc_len[0]), "Adds one.") { fails += 1; eprint("FAIL doc inc\n") }
+    if g_kind[1] != 2 { fails += 1; eprint("FAIL kind struct\n") }
+    if !eq(pool_str(g_sig_off[1], g_sig_len[1]), "struct Point { x:i64, y:i64 }") { fails += 1; eprint("FAIL sig struct\n") }
+    if g_kind[2] != 3 { fails += 1; eprint("FAIL kind enum\n") }
+    if !eq(pool_str(g_sig_off[2], g_sig_len[2]), "enum Shape { Circle(i64), Empty }") { fails += 1; eprint("FAIL sig enum\n") }
+    if !eq(pool_str(g_doc_off[2], g_doc_len[2]), "A shape.") { fails += 1; eprint("FAIL doc enum\n") }
+    if !eq(pool_str(g_sig_off[3], g_sig_len[3]), "extern fn fork() -> i32 !io") { fails += 1; eprint("FAIL sig extern\n") }
+    if g_doc_len[4] != 0 { fails += 1; eprint("FAIL doc none\n") }
+  }
+  // wrapped fn signature + divider comment not attached
+  src2 := "// ---- section ----\nfn wide(a:i64,\n        b:i64) -> i64 {\n  ret a + b\n}\n"
+  parse_text(src2)
+  if g_nsym != 1 { fails += 1; eprint("FAIL nsym2\n") }
+  if g_nsym >= 1 {
+    if !eq(pool_str(g_sig_off[0], g_sig_len[0]), "fn wide(a:i64, b:i64) -> i64") {
+      fails += 1; eprint("FAIL sig wide\n")
+    }
+    if g_doc_len[0] != 0 { fails += 1; eprint("FAIL divider doc\n") }
+  }
+  if fails == 0 { print("selftest: all passed\n"); ret 0 }
+  eprint("selftest: failures\n")
+  ret 1
+}
+fn main() -> i64 !io {
+  first := 0
+  i := 1
+  for i < nargs() {
+    a := arg(i)
+    if eq(a, "--version") { print("tokdoc 0.2.0\n"); ret 0 }
+    else if eq(a, "--help") || eq(a, "-h") { usage(); ret 0 }
+    else if eq(a, "--selftest") { ret selftest() }
+    else if eq(a, "--llms") { g_llms = true; i += 1 }
+    else if starts(a, "--") {
+      eprint("tokdoc: unknown option "); eprint(a); eprint("\n")
+      usage(); ret 2
+    } else { first = i; break }
+  }
+  if first == 0 { usage(); ret 2 }
+  // options may also trail the file list; check the tail first
+  // so a bad option fails before any output
+  for k in first..nargs() {
+    if starts(arg(k), "--") && !eq(arg(k), "--llms") {
+      eprint("tokdoc: unknown option "); eprint(arg(k)); eprint("\n")
+      usage(); ret 2
+    }
+    if eq(arg(k), "--llms") { g_llms = true }
+  }
+  total_src_tokens := 0
+  nfiles := 0
+  for k in first..nargs() {
+    if eq(arg(k), "--llms") { continue }
+    r := tryreadfile(arg(k))
+    match r {
+      Ok(text) => {
+        total_src_tokens += token_est(text)
+        nfiles += 1
+        emit_file(arg(k), text)
+      }
+      Err(code) => {
+        eprint("tokdoc: cannot read "); eprint(arg(k)); eprint("\n")
+        ret 1
+      }
+    }
+  }
+  if nfiles == 0 { usage(); ret 2 }
+  body_tokens := token_est(sub(g_out, 0, g_out_len))
+  if g_llms {
+    print("# tokdoc files="); print(nfiles)
+    print(" source_tokens~="); print(total_src_tokens)
+    print(" output_tokens~="); print(body_tokens); print("\n")
+  } else {
+    print("# tokdoc\n\nfiles="); print(nfiles)
+    print(" source_tokens~="); print(total_src_tokens)
+    print(" output_tokens~="); print(body_tokens); print("\n\n")
+  }
+  print(sub(g_out, 0, g_out_len))
+  if g_out_overflow { eprint("tokdoc: output cap hit, truncated\n"); ret 1 }
+  ret 0
+}

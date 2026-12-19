@@ -1,0 +1,326 @@
+// toklint — tiny line linter, written in Tok.
+// Usage: toklint FILE...
+// Rules (one finding per line per rule, "FILE:LINE:RULE detail"):
+//   long-line             line over 100 bytes (newline excluded)
+//   trailing-ws           space/tab at end of line
+//   tab                   tab anywhere in the line
+//   todo / fixme          TODO / FIXME as a whole word
+//   duplicate-fn          fn/def name already defined in the file
+//   missing-final-newline file does not end with a newline
+// Exit 1 if any finding (or a file cannot be read), 2 on usage.
+// Duplicate detection is heuristic: a trimmed line starting with
+// optional pub/export/async/unsafe/static modifiers then
+// "fn NAME", or "def NAME". Extern declarations do not count,
+// so an extern plus its definition is not a duplicate; same-name
+// methods in different scopes will false-positive.
+
+g_emit := true
+g_path := alloc(u8, 0)
+g_fn_cap := 8192
+g_fn_off := alloc(i64, 8192)
+g_fn_len := alloc(i64, 8192)
+g_fn_line := alloc(i64, 8192)
+g_nfn := 0
+g_pool := alloc(u8, 1048576)
+g_pool_used := 0
+g_detail := alloc(u8, 512)
+g_detail_len := 0
+
+fn eq(a:[]u8, b:[]u8) -> bool {
+  if len(a) != len(b) { ret false }
+  for i in 0..len(a) { if a[i] != b[i] { ret false } }
+  ret true
+}
+fn starts(s:[]u8, p:[]u8) -> bool {
+  if len(s) < len(p) { ret false }
+  for i in 0..len(p) { if s[i] != p[i] { ret false } }
+  ret true
+}
+fn is_alpha(c:u8) -> bool {
+  ret (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+fn is_ident(c:u8) -> bool {
+  ret is_alpha(c) || (c >= '0' && c <= '9')
+}
+fn is_space(c:u8) -> bool { ret c == ' ' || c == 9 }
+fn trim(s:[]u8) -> []u8 {
+  lo := 0
+  hi := len(s)
+  for lo < hi && is_space(s[lo]) { lo += 1 }
+  for hi > lo && is_space(s[hi - 1]) { hi -= 1 }
+  ret sub(s, lo, hi)
+}
+// Whole-word search: neighbours must not be identifier bytes, so
+// TODOS and xTODO do not count but "TODO:" and "(TODO)" do.
+fn has_word(s:[]u8, w:[]u8) -> bool {
+  if len(w) == 0 || len(s) < len(w) { ret false }
+  for i in 0..len(s) - len(w) + 1 {
+    ok := true
+    for j in 0..len(w) { if s[i + j] != w[j] { ok = false } }
+    if ok {
+      before := i == 0 || !is_ident(s[i - 1])
+      after := i + len(w) >= len(s) || !is_ident(s[i + len(w)])
+      if before && after { ret true }
+    }
+  }
+  ret false
+}
+fn detail_reset() { g_detail_len = 0 }
+fn detail_puts(s:[]u8) {
+  for i in 0..len(s) {
+    if g_detail_len < len(g_detail) {
+      g_detail[g_detail_len] = s[i]
+      g_detail_len += 1
+    }
+  }
+}
+fn detail_putn(n:i64) {
+  if n == 0 { detail_puts("0"); ret }
+  digits := alloc(u8, 24)
+  k := 0
+  for n > 0 {
+    digits[k] = u8(48 + n % 10)
+    k += 1
+    n = n / 10
+  }
+  for k > 0 {
+    k -= 1
+    if g_detail_len < len(g_detail) {
+      g_detail[g_detail_len] = digits[k]
+      g_detail_len += 1
+    }
+  }
+}
+fn report(line:i64, rule:[]u8) !io {
+  if !g_emit { ret }
+  print(g_path)
+  print(":")
+  print(line)
+  print(":")
+  print(rule)
+  if g_detail_len > 0 {
+    print(" ")
+    print(sub(g_detail, 0, g_detail_len))
+  }
+  print("\n")
+  detail_reset()
+}
+// If s is a fn/def definition, return its name, else empty.
+fn fn_name(s:[]u8) -> []u8 {
+  t := trim(s)
+  if starts(t, "//") || starts(t, "#") || starts(t, "*") {
+    ret alloc(u8, 0)
+  }
+  // Strip leading modifiers, but not extern (a declaration).
+  again := true
+  for again {
+    again = false
+    if starts(t, "pub ") { t = trim(sub(t, 4, len(t))); again = true }
+    if starts(t, "export ") {
+      t = trim(sub(t, 7, len(t)))
+      again = true
+    }
+    if starts(t, "async ") {
+      t = trim(sub(t, 6, len(t)))
+      again = true
+    }
+    if starts(t, "unsafe ") {
+      t = trim(sub(t, 7, len(t)))
+      again = true
+    }
+    if starts(t, "static ") {
+      t = trim(sub(t, 7, len(t)))
+      again = true
+    }
+  }
+  rest := alloc(u8, 0)
+  if starts(t, "fn ") || starts(t, "fn\t") {
+    rest = trim(sub(t, 3, len(t)))
+  } else if starts(t, "def ") || starts(t, "def\t") {
+    rest = trim(sub(t, 4, len(t)))
+  } else {
+    ret alloc(u8, 0)
+  }
+  if len(rest) == 0 || !is_alpha(rest[0]) { ret alloc(u8, 0) }
+  j := 0
+  for j < len(rest) && is_ident(rest[j]) { j += 1 }
+  ret sub(rest, 0, j)
+}
+// Record a definition; return first-definition line if duplicate.
+fn note_fn(name:[]u8, line:i64) -> i64 {
+  for i in 0..g_nfn {
+    prev := sub(g_pool, g_fn_off[i], g_fn_off[i] + g_fn_len[i])
+    if eq(prev, name) { ret g_fn_line[i] }
+  }
+  if g_nfn < g_fn_cap && g_pool_used + len(name) <= len(g_pool) {
+    g_fn_off[g_nfn] = g_pool_used
+    g_fn_len[g_nfn] = len(name)
+    g_fn_line[g_nfn] = line
+    for i in 0..len(name) {
+      g_pool[g_pool_used] = name[i]
+      g_pool_used += 1
+    }
+    g_nfn += 1
+  }
+  ret 0
+}
+// Lint one file's text; returns the finding count.
+fn lint_text(path:[]u8, text:[]u8) -> i64 !io {
+  g_path = path
+  g_nfn = 0
+  g_pool_used = 0
+  detail_reset()
+  findings := 0
+  line_no := 0
+  pos := 0
+  for pos < len(text) {
+    j := pos
+    for j < len(text) && text[j] != 10 { j += 1 }
+    hi := j
+    if hi > pos && text[hi - 1] == 13 { hi -= 1 }
+    line := sub(text, pos, hi)
+    line_no += 1
+    if len(line) > 100 {
+      findings += 1
+      detail_puts("(")
+      detail_putn(len(line))
+      detail_puts(" > 100)")
+      report(line_no, "long-line")
+    }
+    if len(line) > 0 && is_space(line[len(line) - 1]) {
+      findings += 1
+      report(line_no, "trailing-ws")
+    }
+    has_tab := false
+    for i in 0..len(line) { if line[i] == 9 { has_tab = true } }
+    if has_tab {
+      findings += 1
+      report(line_no, "tab")
+    }
+    if has_word(line, "TODO") {
+      findings += 1
+      report(line_no, "todo")
+    }
+    if has_word(line, "FIXME") {
+      findings += 1
+      report(line_no, "fixme")
+    }
+    name := fn_name(line)
+    if len(name) > 0 {
+      first := note_fn(name, line_no)
+      if first > 0 {
+        findings += 1
+        detail_puts(name)
+        detail_puts(" (first defined line ")
+        detail_putn(first)
+        detail_puts(")")
+        report(line_no, "duplicate-fn")
+      }
+    }
+    if j >= len(text) {
+      pos = len(text)
+    } else {
+      pos = j + 1
+    }
+  }
+  if len(text) > 0 && text[len(text) - 1] != 10 {
+    findings += 1
+    if line_no == 0 { line_no = 1 }
+    report(line_no, "missing-final-newline")
+  }
+  ret findings
+}
+fn usage() !io {
+  eprint("usage: toklint FILE...\n")
+  eprint("       toklint --selftest | --help | --version\n")
+  eprint("Rules: long-line trailing-ws tab todo fixme\n")
+  eprint("duplicate-fn missing-final-newline. Exit 1 on findings.\n")
+}
+fn selftest() -> i64 !io {
+  fails := 0
+  g_emit = false
+  if lint_text("x.tok", "fn a() {\n  ret 1\n}\n") != 0 {
+    fails += 1; eprint("FAIL clean\n")
+  }
+  if lint_text("x.tok", "a \n") != 1 {
+    fails += 1; eprint("FAIL trailing-ws\n")
+  }
+  if lint_text("x.tok", "a\tb\n") != 1 {
+    fails += 1; eprint("FAIL tab\n")
+  }
+  if lint_text("x.tok", "// TODO fix\n// FIXME now\n") != 2 {
+    fails += 1; eprint("FAIL todo/fixme\n")
+  }
+  if lint_text("x.tok", "// TODOS xTODO\n") != 0 {
+    fails += 1; eprint("FAIL todo word boundary\n")
+  }
+  if lint_text("x.tok", "fn a() {}\nfn b() {}\nfn a() {}\n") != 1 {
+    fails += 1; eprint("FAIL duplicate-fn\n")
+  }
+  if lint_text("x.tok", "export fn a() {}\npub fn a() {}\n") != 1 {
+    fails += 1; eprint("FAIL duplicate-fn modifiers\n")
+  }
+  if lint_text("x.tok", "extern fn a() -> i64 !io\nfn a() {}\n") != 0 {
+    fails += 1; eprint("FAIL extern not duplicate\n")
+  }
+  if lint_text("x.tok", "def a():\n\tpass\ndef a():\n\tpass\n") != 3 {
+    fails += 1; eprint("FAIL duplicate def + tab\n")
+  }
+  if lint_text("x.tok", "a") != 1 {
+    fails += 1; eprint("FAIL missing final newline\n")
+  }
+  long := alloc(u8, 102)
+  for i in 0..101 { long[i] = 'a' }
+  long[101] = 10
+  if lint_text("x.tok", long) != 1 {
+    fails += 1; eprint("FAIL long-line\n")
+  }
+  exact := alloc(u8, 101)
+  for i in 0..100 { exact[i] = 'a' }
+  exact[100] = 10
+  if lint_text("x.tok", exact) != 0 {
+    fails += 1; eprint("FAIL long-line boundary\n")
+  }
+  if !eq(fn_name("  pub async fn run(x:i64) {"), "run") {
+    fails += 1; eprint("FAIL fn_name\n")
+  }
+  if len(fn_name("// fn run() {}")) != 0 {
+    fails += 1; eprint("FAIL fn_name comment\n")
+  }
+  g_emit = true
+  if fails == 0 { print("selftest: all passed\n"); ret 0 }
+  eprint("selftest: failures\n")
+  ret 1
+}
+fn main() -> i64 !io {
+  nfiles := 0
+  for i in 1..nargs() {
+    a := arg(i)
+    if eq(a, "--version") { print("toklint 0.2.0\n"); ret 0 }
+    if eq(a, "--help") || eq(a, "-h") { usage(); ret 0 }
+    if eq(a, "--selftest") { ret selftest() }
+    if len(a) > 1 && a[0] == '-' && a[1] == '-' {
+      usage()
+      ret 2
+    }
+    nfiles += 1
+  }
+  if nfiles == 0 { usage(); ret 2 }
+  status := 0
+  for i in 1..nargs() {
+    a := arg(i)
+    r := tryreadfile(a)
+    match r {
+      Ok(text) => {
+        if lint_text(a, text) > 0 { status = 1 }
+      }
+      Err(code) => {
+        eprint("toklint: cannot read ")
+        eprint(a)
+        eprint("\n")
+        status = 1
+      }
+    }
+  }
+  ret status
+}

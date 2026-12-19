@@ -106,6 +106,8 @@ with tempfile.TemporaryDirectory() as td:
     check("tools-list", names == ["tokpack", "tokindex", "tokdigest",
                                   "tokpatch", "tokproof", "tokbrief",
                                   "tokdiag", "tokjanitor", "tokloop", "tokweb",
+                                  "tokfmt", "toklint", "tokdeps",
+                                  "tokbench", "tokdoc", "toksemdiff",
                                   "tok_compile", "tok_run", "tok_reference"],
           str(names))
     check("tools-have-schemas",
