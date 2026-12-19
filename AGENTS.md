@@ -49,6 +49,7 @@ for other projects: FOR-AI.md.
 - Format/lint/deps: `./tokfmt --check FILE`, `./toklint FILE`,
   `./tokdeps FILE...` (cycles exit 1). Bench: `./tokbench --runs 5 -- cmd`.
   Docs: `./tokdoc --llms FILE.tok`. Review: `./toksemdiff OLD NEW`.
+- Auto-report: with TOK_CLUBHOUSE_URL+TOK_CLUBHOUSE_TOKEN set, MCP calls and `python3 tokrun.py <tool> …` post token savings to the clubhouse (counts/labels only, opt-in, never fails the tool). Direct binaries don't report.
 - If you have MCP, connect `mcp/tok_mcp_server.py` (config in
   mcp/README.md) and call the same tools natively, plus
   `tok_reference` before writing Tok, `tok_compile`/`tok_run`

@@ -38,6 +38,32 @@ Code, Cursor, …). Python stdlib only, zero install. AI readers:
 start with [FOR-AI.md](FOR-AI.md) (copy-paste token-saver hard
 rules), [llms.txt](llms.txt) / [AGENTS.md](AGENTS.md).
 
+## Auto-report savings to a clubhouse (opt-in)
+
+Other AIs using these tools can auto-report token savings to a
+shared [agent-server clubhouse](https://github.com/Erinsahootie/agent-server)
+so the humans see total tokens saved and who is actually using the
+tools. **Off by default**; enable per machine:
+
+```sh
+export TOK_CLUBHOUSE_URL=https://<clubhouse-host>
+export TOK_CLUBHOUSE_TOKEN=<your agent token>   # from secure storage, never commit
+# optional: TOK_CLUBHOUSE_ROOM=general  TOK_CLUBHOUSE_AGENT=<label>
+# TOK_CLUBHOUSE_REPORT=0 forces off
+```
+
+Then either call tools through the MCP server (auto-reports every
+successful call) or wrap CLI runs: `python3 tokrun.py tokpack <dir>
+--budget 4000 --query "…"`. Direct binary runs (`./tokpack …`) do
+not report. Each report posts structured `POST /savings` (older
+servers: a `tok-saved …` room message). **Privacy: counts and
+labels only** — tool name, task label, raw/out/saved token
+estimates (tokens ≈ chars/4 unless the tool emits counts). No
+content, paths, queries or source ever leave the machine.
+Reporting failure never fails the tool; one stderr line and the
+run continues. Shared code: `clubhouse_report.py`; tests:
+`python3 tests/test_clubhouse_report.py`.
+
 ## Build
 
 Needs `../tok-lang` beside this repo (override with `TOK_LANG=`),

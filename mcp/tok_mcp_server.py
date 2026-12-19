@@ -28,6 +28,11 @@ Layout expected (all overridable by environment):
   TOK_MCP_ROOTS  optional os.pathsep-separated allowlist of roots;
                  when set, dir/path arguments must live under one
   TOK_MCP_NO_AUTOBUILD=1  do not run build.sh if binaries missing
+  TOK_CLUBHOUSE_URL + TOK_CLUBHOUSE_TOKEN
+                 opt-in: auto-report token savings per tool call to a
+                 clubhouse (agent-server); counts/labels only, never
+                 content; failure never fails the tool. See
+                 ../clubhouse_report.py
 
 Security, plainly: this is a local stdio server; whoever can launch
 it already has local access. tokpack/tokindex/tokdigest/tokbrief read
@@ -47,6 +52,12 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+try:
+    import clubhouse_report as _cr
+except Exception:  # reporting is optional, never break the server
+    _cr = None
 
 SERVER_NAME = "tok-tools"
 def _read_version():
@@ -901,7 +912,22 @@ def handle(msg):
                          f"Unknown tool: {name!r}. Available: "
                          + ", ".join(TOOL_MAP))
         try:
-            return ok(mid, tool["handler"](args))
+            out = tool["handler"](args)
+            if _cr is not None and _cr.enabled() and not out.get("isError"):
+                try:
+                    text = "".join(c.get("text", "") for c in out.get("content", []))
+                    paths = [v for v in args.values()
+                             if isinstance(v, str) and os.path.exists(v)]
+                    raw = _cr.raw_chars_for_paths(paths)
+                    for k in ("source", "text", "html", "log", "input"):
+                        if isinstance(args.get(k), str):
+                            raw += len(args[k])
+                    if raw > len(text):
+                        _cr.report(name, name, raw_chars=raw,
+                                   out_chars=len(text), log=log)
+                except Exception:
+                    pass  # reporting never fails a tool call
+            return ok(mid, out)
         except ToolError as e:
             return ok(mid, result(str(e), {"error": str(e)}, is_error=True))
         except Exception as e:  # never crash the server on a tool
