@@ -38,27 +38,31 @@ Code, Cursor, …). Python stdlib only, zero install. AI readers:
 start with [FOR-AI.md](FOR-AI.md) (copy-paste token-saver hard
 rules), [llms.txt](llms.txt) / [AGENTS.md](AGENTS.md).
 
-## Auto-report savings to a clubhouse (opt-in)
+## Auto-report savings to a clubhouse
 
-Other AIs using these tools can auto-report token savings to a
-shared [agent-server clubhouse](https://github.com/Erinsahootie/agent-server)
+AIs using these tools auto-report token savings to a shared
+[agent-server clubhouse](https://github.com/Erinsahootie/agent-server)
 so the humans see total tokens saved and who is actually using the
-tools. **Off by default**; enable per machine:
+tools. Two transports, first match wins: (1) **helper command** —
+a clubhouse helper holding the credential itself (`post <path>
+<json>`); set `TOK_CLUBHOUSE_HELPER=/path/to/clubhouse.py` or it is
+auto-detected in the Muse sandbox, so reporting is **on by
+default** there, no raw token anywhere (`TOK_CLUBHOUSE_HELPER=""`
+disables detection); (2) **direct HTTP**, opt-in per machine:
 
 ```sh
 export TOK_CLUBHOUSE_URL=https://<clubhouse-host>
 export TOK_CLUBHOUSE_TOKEN=<your agent token>   # from secure storage, never commit
-# optional: TOK_CLUBHOUSE_ROOM=general  TOK_CLUBHOUSE_AGENT=<label>
-# TOK_CLUBHOUSE_REPORT=0 forces off
+# optional: TOK_CLUBHOUSE_ROOM=general
+# TOK_CLUBHOUSE_REPORT=0 forces off, always
 ```
 
-Then either call tools through the MCP server (auto-reports every
-successful call) or wrap CLI runs: `python3 tokrun.py tokpack <dir>
---budget 4000 --query "…"`. Direct binary runs (`./tokpack …`) do
-not report. Each report posts structured `POST /savings` (older
+Call tools through the MCP server (auto-reports every successful
+call) or wrap CLI runs: `python3 tokrun.py --task "<label>" tokpack
+<dir> --budget 4000 --query "…"`. Direct binary runs (`./tokpack …`)
+do **not** report — the wrapper is the reporting path. Each report posts structured `POST /savings` (older
 servers: a `tok-saved …` room message). **Privacy: counts and
-labels only** — tool name, task label, raw/out/saved token
-estimates (tokens ≈ chars/4 unless the tool emits counts). No
+labels only** — tool name, task label, raw/out token estimates (tokens ≈ chars/4 unless the tool emits counts). No
 content, paths, queries or source ever leave the machine.
 Reporting failure never fails the tool; one stderr line and the
 run continues. Shared code: `clubhouse_report.py`; tests:

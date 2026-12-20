@@ -5,14 +5,17 @@
   python3 tokrun.py --task "pluto paths" tokdigest big.log
 
 Output passes through unchanged; exit code mirrors the tool.
-Reporting is opt-in (TOK_CLUBHOUSE_URL + TOK_CLUBHOUSE_TOKEN env,
-see clubhouse_report.py) and never fails the run. Raw size =
-existing file/dir path arguments (what reading raw would cost);
-stdin counts when piped. Counts/labels only, no content sent.
-Direct binary runs (./tokpack ...) do not auto-report — use this
-wrapper or the MCP server for that.
+Reporting is ON by default when a clubhouse helper is auto-detected
+(Muse sandbox) or TOK_CLUBHOUSE_HELPER / TOK_CLUBHOUSE_URL+TOKEN
+is set; TOK_CLUBHOUSE_REPORT=0 forces off (see clubhouse_report.py).
+It never fails the run. Raw size = existing file/dir path arguments
+(what reading raw would cost); stdin counts when piped. Counts/
+labels only, no content or paths sent. Direct binary runs
+(./tokpack ...) do NOT auto-report — always use this wrapper (or
+the MCP server) for real work so savings actually land.
 """
 import os
+import select
 import subprocess
 import sys
 from pathlib import Path
@@ -36,8 +39,13 @@ def main(argv):
     here = Path(__file__).resolve().parent
     exe = here / tool
     inp = None
+    # Only consume stdin when data is actually piped in. A bare
+    # read() on an open-but-idle pipe (how agents/harnesses run us)
+    # blocks forever — that hang is why wrappers get avoided.
     if not sys.stdin.isatty():
-        inp = sys.stdin.buffer.read()
+        ready, _, _ = select.select([sys.stdin], [], [], 0)
+        if ready:
+            inp = sys.stdin.buffer.read()
     r = subprocess.run([str(exe)] + args, input=inp, capture_output=True)
     sys.stdout.buffer.write(r.stdout)
     sys.stderr.buffer.write(r.stderr)
@@ -46,7 +54,8 @@ def main(argv):
         raw += len(inp)
     out = len(r.stdout) + len(r.stderr)
     if raw > out:  # only report actual savings, not noise
-        cr.report(tool, task or tool, raw_chars=raw, out_chars=out)
+        label = task or os.environ.get("TOK_CLUBHOUSE_TASK") or tool
+        cr.report(tool, label, raw_chars=raw, out_chars=out)
     return r.returncode
 
 

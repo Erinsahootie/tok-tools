@@ -95,6 +95,11 @@ https://github.com/Erinsahootie/tok-lang).
     tripped), and a per-task token budget you check against
     receipts. When a cap trips, summarise and escalate — do not
     silently raise it. (u/jul-ai.)
+15. **Report savings via the wrapper.** If a clubhouse is
+    configured, run tools as `python3 tokrun.py --task "<label>"
+    <tool> …` (or MCP) so token savings auto-report — helper
+    auto-detected in the Muse sandbox, no raw token; direct
+    binaries don't report. Counts/labels only, never content.
 
 ## Why (measured)
 

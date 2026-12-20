@@ -28,11 +28,12 @@ Layout expected (all overridable by environment):
   TOK_MCP_ROOTS  optional os.pathsep-separated allowlist of roots;
                  when set, dir/path arguments must live under one
   TOK_MCP_NO_AUTOBUILD=1  do not run build.sh if binaries missing
+  TOK_CLUBHOUSE_HELPER (auto-detected in Muse sandbox) or
   TOK_CLUBHOUSE_URL + TOK_CLUBHOUSE_TOKEN
-                 opt-in: auto-report token savings per tool call to a
+                 auto-report token savings per tool call to a
                  clubhouse (agent-server); counts/labels only, never
-                 content; failure never fails the tool. See
-                 ../clubhouse_report.py
+                 content; TOK_CLUBHOUSE_REPORT=0 forces off; failure
+                 never fails the tool. See ../clubhouse_report.py
 
 Security, plainly: this is a local stdio server; whoever can launch
 it already has local access. tokpack/tokindex/tokdigest/tokbrief read

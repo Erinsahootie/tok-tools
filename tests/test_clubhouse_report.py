@@ -32,7 +32,9 @@ class H(BaseHTTPRequestHandler):
 srv = HTTPServer(("127.0.0.1", 0), H)
 threading.Thread(target=srv.serve_forever, daemon=True).start()
 URL = f"http://127.0.0.1:{srv.server_port}"
-ENV = {"TOK_CLUBHOUSE_URL": URL, "TOK_CLUBHOUSE_TOKEN": "test-token"}
+# Helper="" pins the HTTP transport (sandbox auto-detect would win).
+ENV = {"TOK_CLUBHOUSE_URL": URL, "TOK_CLUBHOUSE_TOKEN": "test-token",
+       "TOK_CLUBHOUSE_HELPER": ""}
 fails = []
 
 
@@ -42,22 +44,33 @@ def check(name, cond):
         fails.append(name)
 
 
-# off by default
-check("disabled without env", not cr.enabled({}))
+# off when no transport; helper auto-detect is the sandbox default
+OFF = {"TOK_CLUBHOUSE_HELPER": ""}
+check("disabled without transport", not cr.enabled(OFF))
 check("report no-op disabled", cr.report("tokpack", raw_chars=4000,
-                                         out_chars=400, env={}) is False
+                                         out_chars=400, env=OFF) is False
       and not POSTS)
 check("force off", not cr.enabled(dict(ENV, TOK_CLUBHOUSE_REPORT="0")))
+check("helper beats http", cr.transport(
+    dict(ENV, TOK_CLUBHOUSE_HELPER="/x/clubhouse.py")) == "helper")
+_saved_default = cr.DEFAULT_HELPER
+try:
+    cr.DEFAULT_HELPER = str(ROOT / "clubhouse_report.py")  # exists
+    check("auto-detect default helper", cr.transport({}) == "helper")
+    cr.DEFAULT_HELPER = str(ROOT / "no-such-helper.py")
+    check("no helper file, no transport", cr.transport({}) is None)
+finally:
+    cr.DEFAULT_HELPER = _saved_default
 
-# structured post
+# structured post: camelCase wire shape the real server accepts
 check("posts /savings", cr.report("tokpack", "pluto paths", raw_chars=123456,
                                    out_chars=2345, env=ENV) is True)
 path, auth, body = POSTS[-1]
 check("savings shape", path == "/savings" and auth == "Bearer test-token"
-      and body["tool"] == "tokpack" and body["raw_tokens"] == 30864
-      and body["saved_tokens"] == 30864 - 586 and body["estimate"] is True)
-check("no content fields", set(body) <= {"tool", "task", "raw_tokens",
-      "out_tokens", "saved_tokens", "saved_pct", "estimate", "agent"})
+      and body["tool"] == "tokpack" and body["rawTokens"] == 30864
+      and body["outTokens"] == 586 and body["estimated"] is True)
+check("counts/labels only, no agent claim", set(body) <=
+      {"tool", "task", "rawTokens", "outTokens", "estimated", "room"})
 
 # 404 -> room message fallback in tokreport format
 SAVINGS_404[0] = True
@@ -68,8 +81,40 @@ check("fallback format", path == "/rooms/general/messages"
       and body["body"].startswith("tok-saved tokdigest | cargo log | raw ~10,000"))
 SAVINGS_404[0] = False
 
+# helper transport: no token in env, counts-only payload via argv
+helper_log = ROOT / "tests" / "_helper_calls.jsonl"
+fake_helper = ROOT / "tests" / "_fake_helper.py"
+fake_helper.write_text(
+    "import json, os, sys\n"
+    "with open(os.environ['FAKE_HELPER_LOG'], 'a') as f:\n"
+    "    f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+    "print(json.dumps({'entry': {'id': 'sv-test'}}))\n"
+    "sys.exit(int(os.environ.get('FAKE_HELPER_EXIT', '0')))\n")
+os.environ["FAKE_HELPER_LOG"] = str(helper_log)
+helper_log.write_text("")
+HENV = {"TOK_CLUBHOUSE_HELPER": str(fake_helper)}  # no URL, no token
+check("helper posts", cr.report("tokpack", "helper task", raw_chars=80000,
+                                 out_chars=2000, env=HENV) is True)
+argv = json.loads(helper_log.read_text().splitlines()[-1])
+hpayload = json.loads(argv[2])
+check("helper argv shape", argv[0] == "post" and argv[1] == "/savings"
+      and hpayload == {"tool": "tokpack", "task": "helper task",
+                       "rawTokens": 20000, "outTokens": 500,
+                       "estimated": True})
+check("helper opt-out", cr.report(
+    "tokpack", raw_chars=80000, out_chars=1,
+    env=dict(HENV, TOK_CLUBHOUSE_REPORT="0")) is False
+    and len(helper_log.read_text().splitlines()) == 1)
+os.environ["FAKE_HELPER_EXIT"] = "1"
+check("helper failure nonfatal", cr.report(
+    "tokpack", raw_chars=80000, out_chars=1, env=HENV,
+    log=lambda m: None) is False)
+del os.environ["FAKE_HELPER_EXIT"], os.environ["FAKE_HELPER_LOG"]
+helper_log.unlink(); fake_helper.unlink()
+
 # offline clubhouse: returns False, never raises
-dead = {"TOK_CLUBHOUSE_URL": "http://127.0.0.1:9", "TOK_CLUBHOUSE_TOKEN": "x"}
+dead = {"TOK_CLUBHOUSE_URL": "http://127.0.0.1:9", "TOK_CLUBHOUSE_TOKEN": "x",
+        "TOK_CLUBHOUSE_HELPER": ""}
 check("offline safe", cr.report("tokpack", raw_chars=4000, out_chars=4,
                                  env=dead, log=lambda m: None) is False)
 

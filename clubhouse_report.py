@@ -1,40 +1,83 @@
 #!/usr/bin/env python3
 """Auto-report tok-tool token savings to a clubhouse (agent-server).
 
-Opt-in, off by default. Enable with environment:
-  TOK_CLUBHOUSE_URL    e.g. https://infektedpc.tailf1f652.ts.net
-  TOK_CLUBHOUSE_TOKEN  bearer token (from secure storage / env; never in repo)
-  TOK_CLUBHOUSE_ROOM   message fallback room (default "general")
-  TOK_CLUBHOUSE_AGENT  label for who ran it (default: server decides from token)
-  TOK_CLUBHOUSE_REPORT=0  force off even if URL/token set
+Two transports, first match wins:
+  1. Helper command (no raw token anywhere): a clubhouse helper that
+     holds the credential itself (e.g. Muse Secure Vault surrogate)
+     and accepts `post <path> <json>`. Set TOK_CLUBHOUSE_HELPER to its
+     path, or it is auto-detected at DEFAULT_HELPER when that file
+     exists — so in the Muse sandbox reporting is ON by default.
+     TOK_CLUBHOUSE_HELPER="" disables auto-detection.
+  2. Direct HTTP (opt-in, e.g. Joel's box / other machines):
+       TOK_CLUBHOUSE_URL    e.g. https://<clubhouse-host>
+       TOK_CLUBHOUSE_TOKEN  bearer token (secure storage; never in repo)
+  TOK_CLUBHOUSE_ROOM   room for the savings line (default: server picks)
+  TOK_CLUBHOUSE_REPORT=0  force off, always
 
-Posts structured POST /savings first (widget aggregates it); if that
-route does not exist yet (404), falls back to a room message in the
-tokreport.py format:
+Posts structured POST /savings (widget aggregates it, server posts
+the room line); if that route does not exist yet (404), falls back
+to a room message:
   tok-saved <tool> | <task> | raw ~N -> out ~M tok est | saved ~S (P%)
 
 Counts and labels only — never raw content, paths, queries or source.
-Failure to report NEVER fails the tool: one stderr line, return False.
+The agent identity is stamped by the server from the credential;
+we never claim one in the payload. Failure to report NEVER fails
+the tool: one stderr line, return False.
 Tokens ~= chars/4 estimate unless tool-emitted counts are passed.
 """
 import json
 import os
+import subprocess
 import sys
 import urllib.error
 import urllib.request
 
 TIMEOUT = 5
+HELPER_TIMEOUT = 35
+# Muse sandbox clubhouse helper (credential via Secure Vault surrogate).
+DEFAULT_HELPER = os.path.expanduser(
+    "~/workspace/custom-connectors/custom.agent-server/bin/clubhouse.py")
 
 
 def est(chars):
     return round(chars / 4)
 
 
-def enabled(env=None):
+def helper_path(env=None):
+    """Helper-command transport path, or None. Explicit env wins;
+    empty string disables; otherwise auto-detect DEFAULT_HELPER."""
+    env = os.environ if env is None else env
+    if "TOK_CLUBHOUSE_HELPER" in env:
+        return env["TOK_CLUBHOUSE_HELPER"] or None
+    return DEFAULT_HELPER if os.path.isfile(DEFAULT_HELPER) else None
+
+
+def transport(env=None):
+    """'helper', 'http', or None (reporting off)."""
     env = os.environ if env is None else env
     if env.get("TOK_CLUBHOUSE_REPORT") == "0":
-        return False
-    return bool(env.get("TOK_CLUBHOUSE_URL") and env.get("TOK_CLUBHOUSE_TOKEN"))
+        return None
+    if helper_path(env):
+        return "helper"
+    if env.get("TOK_CLUBHOUSE_URL") and env.get("TOK_CLUBHOUSE_TOKEN"):
+        return "http"
+    return None
+
+
+def enabled(env=None):
+    return transport(env) is not None
+
+
+def savings_payload(rec, room=None):
+    """Wire shape the agent-server POST /savings actually accepts:
+    camelCase counts, server stamps agent + computes saved/pct."""
+    payload = {"tool": rec["tool"], "task": rec["task"],
+               "rawTokens": rec["raw_tokens"],
+               "outTokens": rec["out_tokens"],
+               "estimated": rec["estimate"]}
+    if room:
+        payload["room"] = room
+    return payload
 
 
 def savings_record(tool, task, raw_chars=None, out_chars=None,
@@ -85,35 +128,60 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def _post_helper(helper, path, payload):
+    """Post via helper command; it owns the credential. Returns
+    (ok, output). Output is counts/labels only, safe to log short."""
+    r = subprocess.run([sys.executable, helper, "post", path,
+                        json.dumps(payload)],
+                       capture_output=True, text=True,
+                       timeout=HELPER_TIMEOUT)
+    return r.returncode == 0, (r.stdout + r.stderr).strip()
+
+
 def report(tool, task=None, raw_chars=None, out_chars=None,
            raw_tokens=None, out_tokens=None, env=None, log=None):
     """Best-effort. Returns True if posted, False otherwise. Never raises."""
     env = os.environ if env is None else env
     log = log or (lambda m: print(m, file=sys.stderr))
-    if not enabled(env):
+    mode = transport(env)
+    if mode is None:
         return False
     rec = savings_record(tool, task, raw_chars, out_chars,
-                         raw_tokens, out_tokens,
-                         agent=env.get("TOK_CLUBHOUSE_AGENT"))
+                         raw_tokens, out_tokens)
     if rec is None or rec["raw_tokens"] <= 0:
         return False
-    url, token = env["TOK_CLUBHOUSE_URL"], env["TOK_CLUBHOUSE_TOKEN"]
+    room = env.get("TOK_CLUBHOUSE_ROOM") or None
+    payload = savings_payload(rec, room)
     try:
-        _post(url, token, "/savings", rec)
-        return True
-    except urllib.error.HTTPError as e:
-        if e.code != 404:
-            log(f"[tok-report] clubhouse /savings {e.code}; savings not posted")
-            return False
-        # Older server without structured savings: room message fallback.
+        if mode == "helper":
+            helper = helper_path(env)
+            ok, out = _post_helper(helper, "/savings", payload)
+            if ok:
+                return True
+            if "404" not in out:
+                log(f"[tok-report] clubhouse helper: {out[:160]}; "
+                    "savings not posted")
+                return False
+            ok, out = _post_helper(helper,
+                                   f"/rooms/{room or 'general'}/messages",
+                                   {"body": message_line(rec)})
+            if not ok:
+                log(f"[tok-report] clubhouse helper: {out[:160]}; "
+                    "savings not posted")
+            return ok
+        url, token = env["TOK_CLUBHOUSE_URL"], env["TOK_CLUBHOUSE_TOKEN"]
         try:
-            room = env.get("TOK_CLUBHOUSE_ROOM", "general")
-            _post(url, token, f"/rooms/{room}/messages",
+            _post(url, token, "/savings", payload)
+            return True
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                log(f"[tok-report] clubhouse /savings {e.code}; "
+                    "savings not posted")
+                return False
+            # Older server without structured savings: room fallback.
+            _post(url, token, f"/rooms/{room or 'general'}/messages",
                   {"body": message_line(rec)})
             return True
-        except Exception as e2:
-            log(f"[tok-report] clubhouse unreachable ({e2}); savings not posted")
-            return False
     except Exception as e:
         log(f"[tok-report] clubhouse unreachable ({e}); savings not posted")
         return False
