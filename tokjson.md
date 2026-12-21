@@ -22,7 +22,7 @@ $ cat users.json
   {"src": "api", "id": 3, "name": "cy", "tag": "z"}
 ]
 $ tokjson users.json
-# tokjson 0.3.0 rows=3 raw=... chars (~... tok) out=... chars (~... tok) saved=...%
+# tokjson 0.4.0 rows=3 raw=... chars (~... tok) out=... chars (~... tok) saved=...%
 # cols:	src	id	name	tag
 # const:	src="api"
 1	"ann"	~
@@ -70,10 +70,10 @@ $ tokjson users.json | tokjson --expand
 
 100 repetitive rows (10 keys: two constant strings, a constant
 array, id/name/email/bool/score/plan, a sometimes-null note),
-generated fixture, `tokjson` 0.3.0:
+generated fixture, `tokjson` 0.4.0:
 
 ```
-# tokjson 0.3.0 rows=100 raw=26368 chars (~6592 tok) out=5931 chars (~1482 tok) saved=77%
+# tokjson 0.4.0 rows=100 raw=26368 chars (~6592 tok) out=5931 chars (~1482 tok) saved=77%
 # cols:	source	region	id	user_name	email	active	score	plan	note	tags
 # const:	source="api-v2"	region="us-east-1"	tags=["alpha","beta"]
 ```
