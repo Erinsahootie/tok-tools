@@ -148,7 +148,7 @@ fn main() -> i64 !io {
     eprint("usage: tokdiag FILE | tokdiag --selftest | tokdiag --version\n")
     ret 2
   }
-  if eq(arg(1), "--version") { print("tokdiag 0.3.0\n"); ret 0 }
+  if eq(arg(1), "--version") { print("tokdiag 0.4.0\n"); ret 0 }
   if eq(arg(1), "--selftest") { ret selftest() }
   r := load(arg(1))
   match r {

@@ -1,0 +1,873 @@
+// tokstate — handoff checkpoint for agent restarts, in Tok.
+// A long session's history is the expensive way to restart: the
+// next agent re-reads every dump to recover a handful of facts.
+// tokstate keeps those facts in one small structured plain-text
+// file (default .tokstate): the next step, key=value facts, open
+// files, decisions, recent failures (e.g. tokloop STOP receipts)
+// and notes. Update it as work happens; on restart read only
+// `tokstate show`, which renders a compact checkpoint capped at
+// a token budget (default 800): next step, files and recent
+// failures are kept, oldest notes/decisions are elided first.
+// Storage is size-capped too (per-section entry caps, 1000-char
+// entries), so the file cannot grow back into a transcript.
+// Usage:
+//   tokstate init [--file PATH] [--force]
+//   tokstate set KEY VALUE...        (set next TEXT = next step)
+//   tokstate add decision|file|failure|note TEXT...
+//   tokstate next TEXT...
+//   tokstate show [--budget N]       (bare `tokstate` = show)
+//   tokstate clear
+// Options (--file PATH, --budget N, --force) may appear anywhere;
+// `--` makes the rest literal text. Default file .tokstate, or
+// $TOKSTATE_FILE. Mutating commands auto-create a missing file;
+// init never clobbers an existing checkpoint without --force.
+// Exit: 0 ok, 1 io / no checkpoint, 2 usage. See tokstate.md.
+extern fn getenv(name:i64) -> i64 !io
+extern fn mkdir(path:i64, mode:i32) -> i32 !io
+extern fn memcpy(dst:i64, src:i64, n:i64) -> i64
+
+// entry kinds
+// 0 decision, 1 file, 2 failure, 3 note, 4 kv
+struct Ent { kind:i64, key:[]u8, val:[]u8 }
+
+g_ents := alloc(Ent, 512)
+g_n := 0
+g_pool := alloc(u8, 1048576)
+g_pool_used := 0
+g_overflow := false
+g_next := ""
+g_has_next := false
+g_out := alloc(u8, 1048576)
+g_out_len := 0
+g_body := alloc(u8, 1048576)
+g_body_len := 0
+g_pos := alloc(i64, 128)
+g_npos := 0
+g_file := ".tokstate"
+g_budget := 800
+g_force := false
+// render state: how many oldest entries of each kind to elide
+g_skip_dec := 0
+g_skip_file := 0
+g_skip_fail := 0
+g_skip_note := 0
+g_skip_kv := 0
+g_next_cap := 0
+
+fn eq(a:[]u8, b:[]u8) -> bool {
+  if len(a) != len(b) { ret false }
+  for i in 0..len(a) { if a[i] != b[i] { ret false } }
+  ret true
+}
+fn starts(s:[]u8, p:[]u8) -> bool {
+  if len(s) < len(p) { ret false }
+  for i in 0..len(p) { if s[i] != p[i] { ret false } }
+  ret true
+}
+fn is_alnum(c:u8) -> bool {
+  ret (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+      (c >= '0' && c <= '9') || c == '_'
+}
+// lexical token estimate, same family as tokdedup/tokpack:
+// alnum runs count 1, each punctuation byte counts 1, space free
+fn token_est(s:[]u8) -> i64 {
+  n := 0
+  i := 0
+  for i < len(s) {
+    c := s[i]
+    if is_alnum(c) {
+      n += 1
+      for i < len(s) && is_alnum(s[i]) { i += 1 }
+    } else if c == 32 || c == 9 || c == 10 || c == 13 {
+      i += 1
+    } else {
+      n += 1
+      i += 1
+    }
+  }
+  ret n
+}
+fn parse_uint(s:[]u8) -> i64 {
+  if len(s) == 0 { ret 0 - 1 }
+  n := 0
+  for c in s {
+    if c < '0' || c > '9' { ret 0 - 1 }
+    n = n * 10 + i64(c - '0')
+    if n > 1000000000 { ret 0 - 1 }
+  }
+  ret n
+}
+fn count_occ(s:[]u8, needle:[]u8) -> i64 {
+  if len(needle) == 0 || len(needle) > len(s) { ret 0 }
+  n := 0
+  for i in 0..len(s) - len(needle) + 1 {
+    if eq(sub(s, i, i + len(needle)), needle) { n += 1 }
+  }
+  ret n
+}
+fn out_c(c:u8) {
+  if g_out_len < len(g_out) { g_out[g_out_len] = c; g_out_len += 1 }
+}
+fn out_s(s:[]u8) { for c in s { out_c(c) } }
+fn out_i64(n:i64) {
+  v := n
+  if v < 0 { out_c('-'); v = 0 - v }
+  if v == 0 { out_c('0'); ret; }
+  buf := alloc(u8, 32)
+  k := 0
+  for v > 0 {
+    buf[k] = u8(48 + v % 10)
+    k += 1
+    v = v / 10
+  }
+  for k > 0 { k -= 1; out_c(buf[k]) }
+}
+fn out_esc(s:[]u8) {
+  for c in s {
+    if c == 9 { out_s("\\t") }
+    else if c == 10 { out_s("\\n") }
+    else if c == 13 { out_s("\\r") }
+    else if c == '\\' { out_s("\\\\") }
+    else { out_c(c) }
+  }
+}
+fn unesc(s:[]u8) -> []u8 {
+  buf := alloc(u8, len(s) + 1)
+  n := 0
+  i := 0
+  for i < len(s) {
+    if s[i] == '\\' && i + 1 < len(s) {
+      d := s[i + 1]
+      if d == 't' { buf[n] = 9 }
+      else if d == 'n' { buf[n] = 10 }
+      else if d == 'r' { buf[n] = 13 }
+      else { buf[n] = d }
+      n += 1
+      i += 2
+    } else {
+      buf[n] = s[i]
+      n += 1
+      i += 1
+    }
+  }
+  ret sub(buf, 0, n)
+}
+fn pool_copy(a:[]u8) -> []u8 {
+  if g_pool_used + len(a) > len(g_pool) {
+    g_overflow = true
+    ret ""
+  }
+  off := g_pool_used
+  for i in 0..len(a) { g_pool[off + i] = a[i] }
+  g_pool_used += len(a)
+  ret sub(g_pool, off, off + len(a))
+}
+// entries are capped at 1000 bytes so one pasted dump cannot
+// become the checkpoint; truncation is marked, never silent
+fn trunc_entry(s:[]u8) -> []u8 {
+  if len(s) <= 1000 { ret s }
+  cut := 994
+  for cut > 0 && s[cut] >= 128 && s[cut] < 192 { cut -= 1 }
+  buf := alloc(u8, cut + 6)
+  for i in 0..cut { buf[i] = s[i] }
+  tail := " [...]"
+  for i in 0..6 { buf[cut + i] = tail[i] }
+  ret buf
+}
+fn kind_cap(kind:i64) -> i64 {
+  if kind == 0 { ret 100 }
+  if kind == 1 { ret 100 }
+  if kind == 2 { ret 50 }
+  if kind == 3 { ret 100 }
+  ret 64
+}
+fn count_kind(kind:i64) -> i64 {
+  n := 0
+  for i in 0..g_n { if g_ents[i].kind == kind { n += 1 } }
+  ret n
+}
+fn remove_at(idx:i64) {
+  for i in idx..g_n - 1 {
+    g_ents[i].kind = g_ents[i + 1].kind
+    g_ents[i].key = g_ents[i + 1].key
+    g_ents[i].val = g_ents[i + 1].val
+  }
+  g_n -= 1
+}
+fn remove_oldest(kind:i64) -> bool {
+  for i in 0..g_n {
+    if g_ents[i].kind == kind { remove_at(i); ret true }
+  }
+  ret false
+}
+// Append one entry, enforcing the storage caps: a repeated file
+// or kv key moves to the end (most recent), and a full section
+// drops its oldest entry. Order within a kind is chronological.
+fn add_entry(kind:i64, key:[]u8, val:[]u8) -> bool {
+  v := trunc_entry(val)
+  if len(v) == 0 { ret false }
+  i := 0
+  for i < g_n {
+    dup := false
+    if kind == 1 && g_ents[i].kind == 1 && eq(g_ents[i].val, v) {
+      dup = true
+    }
+    if kind == 4 && g_ents[i].kind == 4 && eq(g_ents[i].key, key) {
+      dup = true
+    }
+    if dup { remove_at(i) } else { i += 1 }
+  }
+  for count_kind(kind) >= kind_cap(kind) {
+    if !remove_oldest(kind) { break }
+  }
+  if g_n >= len(g_ents) {
+    // unreachable while section caps sum below the table size
+    if !remove_oldest(3) && !remove_oldest(0) &&
+       !remove_oldest(2) && !remove_oldest(1) {
+      remove_oldest(4)
+    }
+  }
+  g_ents[g_n].kind = kind
+  g_ents[g_n].key = pool_copy(key)
+  g_ents[g_n].val = pool_copy(v)
+  if g_overflow { ret false }
+  g_n += 1
+  ret true
+}
+fn set_next(text:[]u8) -> bool {
+  g_next = pool_copy(trunc_entry(text))
+  g_has_next = len(text) > 0
+  ret !g_overflow
+}
+fn reset_state() {
+  g_n = 0
+  g_pool_used = 0
+  g_overflow = false
+  g_next = ""
+  g_has_next = false
+}
+fn valid_key(k:[]u8) -> bool {
+  if len(k) == 0 || len(k) > 64 { ret false }
+  for c in k {
+    if !is_alnum(c) && c != '-' && c != '.' { ret false }
+  }
+  ret true
+}
+// ---- storage: plain-text sections, one entry per line ----
+fn serialize() {
+  g_out_len = 0
+  out_s("# tokstate v1\n[next]\n")
+  if g_has_next { out_esc(g_next); out_c(10) }
+  out_s("[kv]\n")
+  for i in 0..g_n {
+    if g_ents[i].kind == 4 {
+      out_s(g_ents[i].key)
+      out_c('=')
+      out_esc(g_ents[i].val)
+      out_c(10)
+    }
+  }
+  for kind in 0..4 {
+    if kind == 0 { out_s("[decisions]\n") }
+    if kind == 1 { out_s("[files]\n") }
+    if kind == 2 { out_s("[failures]\n") }
+    if kind == 3 { out_s("[notes]\n") }
+    for i in 0..g_n {
+      if g_ents[i].kind == kind {
+        out_s("- ")
+        out_esc(g_ents[i].val)
+        out_c(10)
+      }
+    }
+  }
+}
+fn parse_state(text:[]u8) {
+  reset_state()
+  cur := 0 - 2
+  start := 0
+  for i in 0..len(text) + 1 {
+    if i == len(text) || text[i] == 10 {
+      line := sub(text, start, i)
+      start = i + 1
+      for len(line) > 0 && line[len(line) - 1] == 13 {
+        line = sub(line, 0, len(line) - 1)
+      }
+      if len(line) == 0 || line[0] == '#' {
+        continue
+      }
+      if eq(line, "[next]") { cur = 0 - 1; continue }
+      if eq(line, "[kv]") { cur = 4; continue }
+      if eq(line, "[decisions]") { cur = 0; continue }
+      if eq(line, "[files]") { cur = 1; continue }
+      if eq(line, "[failures]") { cur = 2; continue }
+      if eq(line, "[notes]") { cur = 3; continue }
+      if line[0] == '[' { cur = 0 - 2; continue }
+      if cur == 0 - 1 {
+        v := unesc(line)
+        if g_has_next {
+          buf := alloc(u8, len(g_next) + 1 + len(v))
+          for j in 0..len(g_next) { buf[j] = g_next[j] }
+          buf[len(g_next)] = 32
+          for j in 0..len(v) { buf[len(g_next) + 1 + j] = v[j] }
+          set_next(buf)
+        } else {
+          set_next(v)
+        }
+      } else if cur == 4 {
+        eq_at := 0 - 1
+        for j in 0..len(line) {
+          if line[j] == '=' && eq_at < 0 { eq_at = j }
+        }
+        if eq_at > 0 {
+          k := sub(line, 0, eq_at)
+          if valid_key(k) {
+            add_entry(4, k, unesc(sub(line, eq_at + 1, len(line))))
+          }
+        }
+      } else if cur >= 0 {
+        v := line
+        if starts(v, "- ") { v = sub(v, 2, len(v)) }
+        else if eq(v, "-") { v = "" }
+        if len(v) > 0 { add_entry(cur, "", unesc(v)) }
+      }
+    }
+  }
+}
+// ---- render: compact checkpoint under a token budget ----
+fn skip_of(kind:i64) -> i64 {
+  if kind == 0 { ret g_skip_dec }
+  if kind == 1 { ret g_skip_file }
+  if kind == 2 { ret g_skip_fail }
+  if kind == 3 { ret g_skip_note }
+  ret g_skip_kv
+}
+fn elided_total() -> i64 {
+  ret g_skip_dec + g_skip_file + g_skip_fail +
+      g_skip_note + g_skip_kv
+}
+fn build_body() {
+  g_out_len = 0
+  out_s("next: ")
+  if g_has_next {
+    if g_next_cap < len(g_next) {
+      out_s(sub(g_next, 0, g_next_cap))
+      out_s(" [...]")
+    } else {
+      out_s(g_next)
+    }
+  } else {
+    out_s("(none)")
+  }
+  out_c(10)
+  if elided_total() > 0 {
+    out_s("[... elided ")
+    out_i64(elided_total())
+    out_s(" older")
+    if g_budget >= 100 {
+      if g_skip_note > 0 {
+        out_s(" notes="); out_i64(g_skip_note)
+      }
+      if g_skip_dec > 0 {
+        out_s(" decisions="); out_i64(g_skip_dec)
+      }
+      if g_skip_fail > 0 {
+        out_s(" failures="); out_i64(g_skip_fail)
+      }
+      if g_skip_kv > 0 {
+        out_s(" kv="); out_i64(g_skip_kv)
+      }
+      if g_skip_file > 0 {
+        out_s(" files="); out_i64(g_skip_file)
+      }
+    }
+    out_s(" ...]\n")
+  }
+  // kv and files inline (one line each); the rest as bullets.
+  // Section order is restart priority, so even a hard cut keeps
+  // next / kv / files / recent failures ahead of notes.
+  seen := 0
+  shown := 0
+  for i in 0..g_n {
+    if g_ents[i].kind == 4 {
+      seen += 1
+      if seen > g_skip_kv {
+        if shown == 0 { out_s("kv: ") } else { out_s("; ") }
+        out_s(g_ents[i].key)
+        out_c('=')
+        out_s(g_ents[i].val)
+        shown += 1
+      }
+    }
+  }
+  if shown > 0 { out_c(10) }
+  seen = 0
+  shown = 0
+  for i in 0..g_n {
+    if g_ents[i].kind == 1 {
+      seen += 1
+      if seen > g_skip_file {
+        if shown == 0 { out_s("files: ") } else { out_s(", ") }
+        out_s(g_ents[i].val)
+        shown += 1
+      }
+    }
+  }
+  if shown > 0 { out_c(10) }
+  kinds := alloc(i64, 3)
+  kinds[0] = 2
+  kinds[1] = 0
+  kinds[2] = 3
+  for s in 0..3 {
+    kind := kinds[s]
+    seen = 0
+    shown = 0
+    for i in 0..g_n {
+      if g_ents[i].kind == kind {
+        seen += 1
+        if seen > skip_of(kind) {
+          if shown == 0 && kind == 2 { out_s("failures:\n") }
+          if shown == 0 && kind == 0 { out_s("decisions:\n") }
+          if shown == 0 && kind == 3 { out_s("notes:\n") }
+          out_s("- ")
+          out_s(g_ents[i].val)
+          out_c(10)
+          shown += 1
+        }
+      }
+    }
+  }
+}
+// header carries the token count of the whole render, itself
+// included; iterate until the printed number is the real one
+fn assemble() -> i64 {
+  for i in 0..g_out_len { g_body[i] = g_out[i] }
+  g_body_len = g_out_len
+  guess := token_est(sub(g_body, 0, g_body_len)) + 10
+  actual := guess
+  for iter in 0..4 {
+    g_out_len = 0
+    out_s("# tokstate tokens~=")
+    out_i64(guess)
+    out_c('/')
+    out_i64(g_budget)
+    out_c(10)
+    out_s(sub(g_body, 0, g_body_len))
+    actual = token_est(sub(g_out, 0, g_out_len))
+    if actual == guess { break }
+    guess = actual
+  }
+  ret actual
+}
+// Drop oldest entries until the render fits the budget.
+// Priority: notes, then decisions, then failures beyond the
+// most recent 3, then kv, then files, then failures down to
+// the most recent 1, then truncate the next step itself.
+fn render(budget:i64) -> i64 {
+  g_budget = budget
+  g_skip_dec = 0
+  g_skip_file = 0
+  g_skip_fail = 0
+  g_skip_note = 0
+  g_skip_kv = 0
+  g_next_cap = len(g_next)
+  tokens := 0
+  for true {
+    build_body()
+    tokens = assemble()
+    if tokens <= budget { break }
+    if g_skip_note < count_kind(3) { g_skip_note += 1 }
+    else if g_skip_dec < count_kind(0) { g_skip_dec += 1 }
+    else if g_skip_fail < count_kind(2) - 3 { g_skip_fail += 1 }
+    else if g_skip_kv < count_kind(4) { g_skip_kv += 1 }
+    else if g_skip_file < count_kind(1) { g_skip_file += 1 }
+    else if g_skip_fail < count_kind(2) - 1 { g_skip_fail += 1 }
+    else if g_has_next && g_next_cap > 0 {
+      g_next_cap = g_next_cap / 2
+    }
+    else if g_skip_fail < count_kind(2) { g_skip_fail += 1 }
+    else { break }
+  }
+  ret tokens
+}
+// ---- file io ----
+fn getenv_slice(name:[]u8) -> []u8 !io {
+  buf := alloc(u8, len(name) + 1)
+  for i in 0..len(name) { buf[i] = name[i] }
+  buf[len(name)] = 0
+  ptr := getenv(addr(buf))
+  if ptr == 0 { ret sub(buf, 0, 0) }
+  out := alloc(u8, 4096)
+  one := alloc(u8, 1)
+  n := 0
+  for n < 4095 {
+    memcpy(addr(one), ptr + n, 1)
+    if one[0] == 0 { break }
+    out[n] = one[0]
+    n += 1
+  }
+  ret sub(out, 0, n)
+}
+fn mkdir_parents(path:[]u8) !io {
+  buf := alloc(u8, len(path) + 1)
+  for i in 0..len(path) { buf[i] = path[i] }
+  buf[len(path)] = 0
+  for i in 1..len(path) {
+    if buf[i] == '/' {
+      buf[i] = 0
+      mkdir(addr(buf), 511)
+      buf[i] = '/'
+    }
+  }
+}
+fn save_state() -> bool !io {
+  serialize()
+  mkdir_parents(g_file)
+  ret writefile(g_file, sub(g_out, 0, g_out_len))
+}
+// returns 1 loaded, 0 missing/unreadable (state reset empty)
+fn load_state() -> i64 !io {
+  r := tryreadfile(g_file)
+  match r {
+    Ok(text) => { parse_state(text); ret 1 }
+    Err(code) => { reset_state(); ret 0 }
+  }
+  ret 0
+}
+fn saved_line() !io {
+  print("tokstate: saved ")
+  print(g_file)
+  print(" next=")
+  if g_has_next { print(1) } else { print(0) }
+  print(" kv="); print(count_kind(4))
+  print(" decisions="); print(count_kind(0))
+  print(" files="); print(count_kind(1))
+  print(" failures="); print(count_kind(2))
+  print(" notes="); print(count_kind(3))
+  print("\n")
+}
+fn join_pos(from:i64) -> []u8 !io {
+  total := 0
+  for i in from..g_npos {
+    total += len(arg(g_pos[i])) + 1
+  }
+  buf := alloc(u8, total + 1)
+  n := 0
+  for i in from..g_npos {
+    if i > from { buf[n] = 32; n += 1 }
+    a := arg(g_pos[i])
+    for j in 0..len(a) { buf[n] = a[j]; n += 1 }
+  }
+  ret sub(buf, 0, n)
+}
+fn make_label(prefix:[]u8, n:i64) -> []u8 {
+  buf := alloc(u8, len(prefix) + 12)
+  for i in 0..len(prefix) { buf[i] = prefix[i] }
+  digits := alloc(u8, 12)
+  k := 0
+  v := n
+  if v == 0 { digits[k] = '0'; k += 1 }
+  for v > 0 {
+    digits[k] = u8(48 + v % 10)
+    k += 1
+    v = v / 10
+  }
+  m := len(prefix)
+  for k > 0 { k -= 1; buf[m] = digits[k]; m += 1 }
+  ret sub(buf, 0, m)
+}
+fn selftest() -> i64 !io {
+  fails := 0
+  // build, serialize, parse back: everything survives
+  reset_state()
+  set_next("wire tokstate into build.sh after review")
+  add_entry(4, "goal", "handoff checkpoint")
+  add_entry(4, "branch", "main")
+  add_entry(0, "", "plain-text sections, no json")
+  add_entry(1, "", "state.tok")
+  add_entry(1, "", "tokstate.md")
+  add_entry(2, "", "tokloop STOP: same error x3")
+  add_entry(3, "", "budget default 800")
+  serialize()
+  saved := sub(g_out, 0, g_out_len)
+  if count_occ(saved, "# tokstate v1\n[next]\n") != 1 { fails += 1 }
+  if count_occ(saved, "[decisions]\n- plain-text") != 1 {
+    fails += 1
+  }
+  if count_occ(saved, "[kv]\ngoal=handoff checkpoint\n") != 1 {
+    fails += 1
+  }
+  parse_state(saved)
+  if !g_has_next ||
+     !eq(g_next, "wire tokstate into build.sh after review") {
+    fails += 1
+  }
+  if count_kind(0) != 1 || count_kind(1) != 2 ||
+     count_kind(2) != 1 || count_kind(3) != 1 ||
+     count_kind(4) != 2 { fails += 1 }
+  // kv update replaces; repeated file dedupes to one entry
+  add_entry(4, "goal", "restart small")
+  add_entry(1, "", "state.tok")
+  if count_kind(4) != 2 || count_kind(1) != 2 { fails += 1 }
+  render(800)
+  body := sub(g_out, 0, g_out_len)
+  if count_occ(body, "goal=restart small") != 1 { fails += 1 }
+  if count_occ(body, "goal=handoff") != 0 { fails += 1 }
+  if count_occ(body, "next: wire tokstate") != 1 { fails += 1 }
+  if count_occ(body, "files: tokstate.md, state.tok") != 1 {
+    fails += 1
+  }
+  if count_occ(body, "elided") != 0 { fails += 1 }
+  // escapes round-trip through storage
+  reset_state()
+  add_entry(3, "", "tab\there back\\slash")
+  serialize()
+  if count_occ(sub(g_out, 0, g_out_len), "tab\\there back\\\\slash") != 1 {
+    fails += 1
+  }
+  parse_state(sub(g_out, 0, g_out_len))
+  if count_kind(3) != 1 ||
+     !eq(g_ents[0].val, "tab\there back\\slash") { fails += 1 }
+  // tolerant parse: comments, unknown section, = in kv value,
+  // multi-line next joined, bare list lines
+  parse_state("# hand edited\n[next]\nfirst part\nsecond part\n[weird]\n- ignored\n[kv]\nexpr=a=b\n[notes]\nbare note\n- listed note\n")
+  if !eq(g_next, "first part second part") { fails += 1 }
+  if count_kind(4) != 1 || !eq(g_ents[0].val, "a=b") {
+    fails += 1
+  }
+  if count_kind(3) != 2 { fails += 1 }
+  // storage caps: section cap drops oldest, entry cap truncates
+  reset_state()
+  for i in 0..105 { add_entry(3, "", make_label("note-", i)) }
+  if count_kind(3) != 100 { fails += 1 }
+  if !eq(g_ents[0].val, "note-5") { fails += 1 }
+  big := alloc(u8, 1500)
+  for i in 0..1500 { big[i] = 'x' }
+  add_entry(0, "", big)
+  if len(g_ents[g_n - 1].val) != 1000 { fails += 1 }
+  if count_occ(g_ents[g_n - 1].val, " [...]") != 1 { fails += 1 }
+  // budget cap: oldest notes/decisions elided first, next +
+  // files + newest failure survive, marker present
+  reset_state()
+  set_next("run the functional test")
+  add_entry(1, "", "state.tok")
+  for i in 0..20 {
+    add_entry(3, "", make_label("oldnote-", i))
+    add_entry(0, "", make_label("decision-", i))
+  }
+  for i in 0..5 { add_entry(2, "", make_label("failure-", i)) }
+  tokens := render(120)
+  body = sub(g_out, 0, g_out_len)
+  if tokens > 120 { fails += 1 }
+  if token_est(body) != tokens { fails += 1 }
+  if count_occ(body, "next: run the functional test") != 1 {
+    fails += 1
+  }
+  if count_occ(body, "files: state.tok") != 1 { fails += 1 }
+  if count_occ(body, "failure-4") != 1 { fails += 1 }
+  if count_occ(body, "oldnote-0") != 0 { fails += 1 }
+  if count_occ(body, "[... elided ") != 1 { fails += 1 }
+  // generous budget keeps everything, no marker
+  tokens = render(800)
+  body = sub(g_out, 0, g_out_len)
+  if tokens > 800 { fails += 1 }
+  if count_occ(body, "oldnote-0") != 1 { fails += 1 }
+  if count_occ(body, "elided") != 0 { fails += 1 }
+  // tiny budget still caps and keeps a short next step
+  reset_state()
+  set_next("go")
+  for i in 0..30 { add_entry(3, "", make_label("filler-", i)) }
+  tokens = render(30)
+  if tokens > 30 { fails += 1 }
+  if count_occ(sub(g_out, 0, g_out_len), "next: go") != 1 {
+    fails += 1
+  }
+  // empty checkpoint renders and round-trips
+  reset_state()
+  tokens = render(800)
+  if count_occ(sub(g_out, 0, g_out_len), "next: (none)") != 1 {
+    fails += 1
+  }
+  serialize()
+  parse_state(sub(g_out, 0, g_out_len))
+  if g_n != 0 || g_has_next { fails += 1 }
+  // helpers
+  if parse_uint("800") != 800 { fails += 1 }
+  if parse_uint("8x") != 0 - 1 { fails += 1 }
+  if !valid_key("goal-1.x") { fails += 1 }
+  if valid_key("bad key") || valid_key("a=b") || valid_key("") {
+    fails += 1
+  }
+  if fails == 0 {
+    print("selftest: all passed\n")
+    ret 0
+  }
+  eprint("selftest: failures\n")
+  ret 1
+}
+fn usage() -> i64 !io {
+  eprint("usage: tokstate init [--file PATH] [--force]\n")
+  eprint("       tokstate set KEY VALUE... | next TEXT...\n")
+  eprint("       tokstate add decision|file|failure|note TEXT...\n")
+  eprint("       tokstate show [--budget N] | clear\n")
+  eprint("       tokstate --selftest | --version | --help\n")
+  ret 2
+}
+fn help() -> i64 !io {
+  print("tokstate — handoff checkpoint: decisions, open files,\n")
+  print("failures and next step in one small file, so an agent\n")
+  print("restart reads `tokstate show` instead of the history.\n")
+  print("usage: tokstate init [--file PATH] [--force]\n")
+  print("       tokstate set KEY VALUE... | next TEXT...\n")
+  print("       tokstate add decision|file|failure|note TEXT...\n")
+  print("       tokstate show [--budget N] | clear\n")
+  print("       tokstate --selftest | --version | --help\n")
+  print("  --file PATH  checkpoint file (default .tokstate,\n")
+  print("               or $TOKSTATE_FILE); options may appear\n")
+  print("               anywhere, `--` makes the rest literal\n")
+  print("  --budget N   show cap in tokens~ (default 800, min 30);\n")
+  print("               oldest notes/decisions elided first,\n")
+  print("               next + files + recent failures kept\n")
+  print("  --force      init resets an existing checkpoint\n")
+  print("bare `tokstate` = show. Mutations auto-create the file.\n")
+  ret 0
+}
+fn kind_of(s:[]u8) -> i64 {
+  if eq(s, "decision") || eq(s, "decisions") { ret 0 }
+  if eq(s, "file") || eq(s, "files") { ret 1 }
+  if eq(s, "failure") || eq(s, "failures") { ret 2 }
+  if eq(s, "note") || eq(s, "notes") { ret 3 }
+  ret 0 - 1
+}
+fn main() -> i64 !io {
+  env_file := getenv_slice("TOKSTATE_FILE")
+  if len(env_file) > 0 { g_file = env_file }
+  literal := false
+  i := 1
+  for i < nargs() {
+    a := arg(i)
+    if !literal && eq(a, "--") { literal = true }
+    else if !literal && g_npos == 0 && eq(a, "--version") {
+      print("tokstate 0.4.0\n"); ret 0
+    }
+    else if !literal && g_npos == 0 && eq(a, "--selftest") {
+      ret selftest()
+    }
+    else if !literal && g_npos == 0 &&
+            (eq(a, "--help") || eq(a, "-h")) { ret help() }
+    else if !literal && eq(a, "--force") { g_force = true }
+    else if !literal && eq(a, "--file") {
+      i += 1
+      if i >= nargs() { ret usage() }
+      g_file = arg(i)
+    }
+    else if !literal && starts(a, "--file=") {
+      g_file = sub(a, 7, len(a))
+    }
+    else if !literal && eq(a, "--budget") {
+      i += 1
+      if i >= nargs() { ret usage() }
+      g_budget = parse_uint(arg(i))
+    }
+    else if !literal && starts(a, "--budget=") {
+      g_budget = parse_uint(sub(a, 9, len(a)))
+    }
+    else {
+      if g_npos >= len(g_pos) { ret usage() }
+      g_pos[g_npos] = i
+      g_npos += 1
+    }
+    i += 1
+  }
+  if len(g_file) == 0 || len(g_file) > 4095 { ret usage() }
+  if g_budget < 30 || g_budget > 100000 { ret usage() }
+  cmd := "show"
+  if g_npos > 0 { cmd = arg(g_pos[0]) }
+  if eq(cmd, "init") {
+    if g_npos > 1 { ret usage() }
+    if load_state() == 1 && !g_force {
+      print("tokstate: exists ")
+      print(g_file)
+      print(" (unchanged; --force resets)\n")
+      ret 0
+    }
+    reset_state()
+    if !save_state() {
+      eprint("tokstate: cannot write file\n"); ret 1
+    }
+    print("tokstate: initialized ")
+    print(g_file)
+    print("\n")
+    ret 0
+  }
+  if eq(cmd, "clear") {
+    if g_npos > 1 { ret usage() }
+    reset_state()
+    if !save_state() {
+      eprint("tokstate: cannot write file\n"); ret 1
+    }
+    print("tokstate: cleared ")
+    print(g_file)
+    print("\n")
+    ret 0
+  }
+  if eq(cmd, "show") {
+    if g_npos > 1 { ret usage() }
+    if load_state() == 0 {
+      eprint("tokstate: no checkpoint at ")
+      eprint(g_file)
+      eprint(" (run: tokstate init)\n")
+      ret 1
+    }
+    render(g_budget)
+    print(sub(g_out, 0, g_out_len))
+    ret 0
+  }
+  if eq(cmd, "next") {
+    text := join_pos(1)
+    if len(text) == 0 { ret usage() }
+    load_state()
+    if !set_next(text) || !save_state() {
+      eprint("tokstate: cannot write file\n"); ret 1
+    }
+    saved_line()
+    ret 0
+  }
+  if eq(cmd, "set") {
+    if g_npos < 3 { ret usage() }
+    key := arg(g_pos[1])
+    text := join_pos(2)
+    if len(text) == 0 { ret usage() }
+    load_state()
+    if eq(key, "next") {
+      if !set_next(text) { ret 1 }
+    } else {
+      if !valid_key(key) { ret usage() }
+      if !add_entry(4, key, text) { ret 1 }
+    }
+    if !save_state() {
+      eprint("tokstate: cannot write file\n"); ret 1
+    }
+    saved_line()
+    ret 0
+  }
+  if eq(cmd, "add") {
+    if g_npos < 3 { ret usage() }
+    what := arg(g_pos[1])
+    text := join_pos(2)
+    if len(text) == 0 { ret usage() }
+    load_state()
+    if eq(what, "next") {
+      if !set_next(text) { ret 1 }
+    } else {
+      kind := kind_of(what)
+      if kind < 0 { ret usage() }
+      if !add_entry(kind, "", text) { ret 1 }
+    }
+    if !save_state() {
+      eprint("tokstate: cannot write file\n"); ret 1
+    }
+    saved_line()
+    ret 0
+  }
+  ret usage()
+}

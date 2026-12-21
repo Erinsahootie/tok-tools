@@ -1,0 +1,697 @@
+// tokcount — calibrated BPE-token estimator (heuristic, not a
+// real tokenizer). Better than chars/4 because it models the
+// features BPE actually splits on, per content type:
+//   * alphanumeric runs split into segments at case/digit/
+//     underscore transitions (camelCase, snake_case, letter<->digit,
+//     acronym boundaries like XML|Http, contractions like don|'t);
+//     each segment costs 1 token up to ~6 chars, then subword
+//     chunking adds a per-char slope (steeper for code/json
+//     identifiers than for prose words)
+//   * digit runs chunk 3 digits per token
+//   * punctuation ~1 token each, but common merged pairs/triples
+//     (:: -> == != <= >= && || => () [] {} ... === etc.) count 1
+//   * whitespace is mostly free (it merges with the next token);
+//     indentation, tabs and newlines cost a fraction each
+//   * non-ASCII UTF-8 codepoints cost ~1 (2-byte), ~1.2 (3-byte,
+//     e.g. CJK), ~1.8 (4-byte, e.g. emoji) tokens
+//   * long opaque runs (base64/hash-like, many case transitions)
+//     cost ~1 token per 3.3 chars instead of 1 per segment
+// Costs are milli-tokens internally, summed and rounded. The
+// reported range is an honest error bar by type (prose +-12%,
+// md/json +-15%, code +-18%): ratios are heuristic estimates,
+// NOT counts from any real tokenizer vocabulary. No tiktoken was
+// available in the build sandbox to validate against; treat the
+// estimate as a budgeting number, not an exact count.
+// Usage: tokcount [FILE|-] [--type code|json|prose|md|auto] [--json]
+//        (stdin if no FILE; auto = extension, else content sniff)
+//        tokcount --selftest | --version | --help
+extern fn read(fd:i32, ptr:i64, n:i64) -> i64 !io
+
+// type codes: 0 auto, 1 code, 2 json, 3 prose, 4 md
+g_json := false
+g_req_type := 0
+
+fn eq(a:[]u8, b:[]u8) -> bool {
+  if len(a) != len(b) { ret false }
+  for i in 0..len(a) { if a[i] != b[i] { ret false } }
+  ret true
+}
+fn starts(s:[]u8, p:[]u8) -> bool {
+  if len(s) < len(p) { ret false }
+  for i in 0..len(p) { if s[i] != p[i] { ret false } }
+  ret true
+}
+// case-insensitive suffix test; p must already be lowercase
+fn ends_ci(s:[]u8, p:[]u8) -> bool {
+  if len(s) < len(p) { ret false }
+  off := len(s) - len(p)
+  for i in 0..len(p) {
+    c := s[off + i]
+    if c >= 'A' && c <= 'Z' { c = u8(i64(c) + 32) }
+    if c != p[i] { ret false }
+  }
+  ret true
+}
+fn is_lower(c:u8) -> bool { ret c >= 'a' && c <= 'z' }
+fn is_upper(c:u8) -> bool { ret c >= 'A' && c <= 'Z' }
+fn is_digit(c:u8) -> bool { ret c >= '0' && c <= '9' }
+fn is_letter(c:u8) -> bool { ret is_lower(c) || is_upper(c) }
+fn is_alnum(c:u8) -> bool { ret is_letter(c) || is_digit(c) }
+// char class: 0 lower, 1 upper, 2 digit, 3 underscore, 4 apostrophe
+fn class_of(c:u8) -> i64 {
+  if is_lower(c) { ret 0 }
+  if is_upper(c) { ret 1 }
+  if is_digit(c) { ret 2 }
+  if c == '_' { ret 3 }
+  ret 4
+}
+fn parse_type(s:[]u8) -> i64 {
+  if eq(s, "auto") { ret 0 }
+  if eq(s, "code") { ret 1 }
+  if eq(s, "json") { ret 2 }
+  if eq(s, "prose") { ret 3 }
+  if eq(s, "md") || eq(s, "markdown") { ret 4 }
+  ret 0 - 1
+}
+fn type_name(typ:i64) -> []u8 {
+  if typ == 1 { ret "code" }
+  if typ == 2 { ret "json" }
+  if typ == 4 { ret "md" }
+  ret "prose"
+}
+fn range_pct(typ:i64) -> i64 {
+  if typ == 3 { ret 12 }
+  if typ == 1 { ret 18 }
+  ret 15
+}
+// type from filename extension; 0 = unknown, sniff the content
+fn type_from_path(path:[]u8) -> i64 {
+  if ends_ci(path, ".json") || ends_ci(path, ".jsonl") { ret 2 }
+  if ends_ci(path, ".md") || ends_ci(path, ".markdown") { ret 4 }
+  if ends_ci(path, ".txt") || ends_ci(path, ".text") { ret 3 }
+  if ends_ci(path, ".rs") || ends_ci(path, ".tok") ||
+     ends_ci(path, ".py") || ends_ci(path, ".js") ||
+     ends_ci(path, ".mjs") || ends_ci(path, ".ts") ||
+     ends_ci(path, ".tsx") || ends_ci(path, ".jsx") ||
+     ends_ci(path, ".c") || ends_ci(path, ".h") ||
+     ends_ci(path, ".cc") || ends_ci(path, ".cpp") ||
+     ends_ci(path, ".hpp") || ends_ci(path, ".java") ||
+     ends_ci(path, ".go") || ends_ci(path, ".rb") ||
+     ends_ci(path, ".php") || ends_ci(path, ".sh") ||
+     ends_ci(path, ".bash") || ends_ci(path, ".toml") ||
+     ends_ci(path, ".yaml") || ends_ci(path, ".yml") ||
+     ends_ci(path, ".xml") || ends_ci(path, ".html") ||
+     ends_ci(path, ".htm") || ends_ci(path, ".css") ||
+     ends_ci(path, ".sql") || ends_ci(path, ".swift") ||
+     ends_ci(path, ".kt") || ends_ci(path, ".scala") ||
+     ends_ci(path, ".lua") || ends_ci(path, ".pl") ||
+     ends_ci(path, ".hs") || ends_ci(path, ".ml") ||
+     ends_ci(path, ".dart") || ends_ci(path, ".vue") { ret 1 }
+  ret 0
+}
+// content sniff for stdin / unknown extensions
+fn sniff_type(s:[]u8) -> i64 {
+  quotes := 0
+  braces := 0
+  colons := 0
+  semis := 0
+  code_punct := 0
+  quote_colon := 0
+  links := 0
+  headings := 0
+  fences := 0
+  list_items := 0
+  first := 0
+  at_line_start := true
+  for i in 0..len(s) {
+    c := s[i]
+    if first == 0 && c != 32 && c != 9 && c != 10 && c != 13 {
+      first = i64(c)
+    }
+    if c == '"' { quotes += 1 }
+    if c == '{' || c == '}' || c == '[' || c == ']' { braces += 1 }
+    if c == ':' { colons += 1 }
+    if c == ';' { semis += 1 }
+    if c == '{' || c == '}' || c == '(' || c == ')' ||
+       c == ';' || c == '=' || c == '<' || c == '>' ||
+       c == '+' || c == '*' || c == '|' || c == '&' ||
+       c == '%' || c == '\\' { code_punct += 1 }
+    if i + 1 < len(s) && c == '"' && s[i + 1] == ':' {
+      quote_colon += 1
+    }
+    if i + 1 < len(s) && c == ']' && s[i + 1] == '(' { links += 1 }
+    if at_line_start {
+      if c == '#' { headings += 1 }
+      if c == '-' && i + 1 < len(s) && s[i + 1] == 32 {
+        list_items += 1
+      }
+      if c == '`' && i + 2 < len(s) && s[i + 1] == '`' &&
+         s[i + 2] == '`' { fences += 1 }
+    }
+    at_line_start = c == 10
+  }
+  // JSON: opens with { or [, quoted keys, "key": pattern
+  if (first == 123 || first == 91) && quotes >= 2 && colons >= 1 {
+    ret 2
+  }
+  if quote_colon >= 2 && braces >= 2 { ret 2 }
+  // markdown: fences, or headings combined with lists/links
+  if fences >= 1 { ret 4 }
+  if headings >= 2 { ret 4 }
+  if headings >= 1 && (list_items >= 1 || links >= 1) { ret 4 }
+  if list_items >= 3 && links >= 1 { ret 4 }
+  // code: punctuation density, or statement punctuation present
+  if len(s) > 0 && code_punct * 100 >= len(s) * 4 { ret 1 }
+  if semis >= 2 && braces >= 1 { ret 1 }
+  ret 3
+}
+fn resolve_type(path:[]u8, data:[]u8, req:i64) -> i64 {
+  if req != 0 { ret req }
+  if len(path) > 0 {
+    t := type_from_path(path)
+    if t != 0 { ret t }
+  }
+  ret sniff_type(data)
+}
+// cost in milli-tokens of one alnum segment. eff_x2 is the
+// effective length x2 (underscore counts half, it usually merges
+// with the following segment: "_count" is about one token).
+fn seg_cost(eff_x2:i64, letters:i64, upper:i64,
+            digits:i64, contraction:bool, typ:i64) -> i64 {
+  if digits > 0 && letters == 0 {
+    // BPE digit chunking: up to 3 digits per token
+    ret ((digits + 2) / 3) * 1000
+  }
+  if contraction {
+    if letters <= 3 { ret 1000 }
+    ret 1000 + (letters - 3) * 250
+  }
+  if letters == 0 {
+    // underscores only: "_" merges, "__" is about a token
+    if eff_x2 <= 2 { ret 500 }
+    ret 1000
+  }
+  if upper == letters && upper >= 2 {
+    // acronym: JSON/HTTP are one token, longer ones chunk ~3
+    if eff_x2 <= 8 { ret 1000 }
+    ret 1000 + (eff_x2 - 8) * 175
+  }
+  // ordinary word / identifier segment: 1 token to ~6 chars,
+  // then subword slope; code/json identifiers split sooner
+  slope := 220
+  if typ == 4 { slope = 250 }
+  if typ == 1 || typ == 2 { slope = 280 }
+  if eff_x2 <= 12 { ret 1000 }
+  ret 1000 + (eff_x2 - 12) * slope / 2
+}
+fn merged3(s:[]u8, i:i64) -> bool {
+  if i + 2 >= len(s) { ret false }
+  t := sub(s, i, i + 3)
+  if eq(t, "===") || eq(t, "!==") || eq(t, "...") ||
+     eq(t, "<<=") || eq(t, ">>=") || eq(t, "**=") ||
+     eq(t, "//=") || eq(t, "&&=") || eq(t, "||=") ||
+     eq(t, "??=") || eq(t, "->*") { ret true }
+  // repeated markup/comment runs: ``` ### --- *** ~~~ ===
+  c := s[i]
+  if s[i + 1] == c && s[i + 2] == c &&
+     (c == '`' || c == '#' || c == '-' || c == '*' ||
+      c == '~' || c == '=') { ret true }
+  ret false
+}
+fn merged2(s:[]u8, i:i64, typ:i64) -> bool {
+  if i + 1 >= len(s) { ret false }
+  a := s[i]
+  b := s[i + 1]
+  if (a == ':' && (b == ':' || b == '=')) ||
+     (a == '-' && (b == '>' || b == '-' || b == '=')) ||
+     (a == '=' && (b == '=' || b == '>')) ||
+     (a == '!' && b == '=') ||
+     (a == '<' && (b == '=' || b == '<' || b == '-')) ||
+     (a == '>' && (b == '=' || b == '>')) ||
+     (a == '&' && (b == '&' || b == '=')) ||
+     (a == '|' && (b == '|' || b == '=')) ||
+     (a == '+' && (b == '+' || b == '=')) ||
+     (a == '*' && (b == '*' || b == '=' || b == '/')) ||
+     (a == '/' && (b == '/' || b == '*' || b == '=')) ||
+     (a == '%' && b == '=') || (a == '^' && b == '=') ||
+     (a == '.' && b == '.') ||
+     (a == '?' && (b == '.' || b == '?')) ||
+     (a == '(' && b == ')') || (a == '[' && b == ']') ||
+     (a == '{' && b == '}') ||
+     (a == '"' && b == '"') || (a == 39 && b == 39) ||
+     (a == '#' && b == '#') || (a == '`' && b == '`') ||
+     (a == '~' && b == '~') { ret true }
+  if typ == 2 {
+    // json structural merges: {"  ":  ",  "}  [" etc.
+    if a == '"' && (b == ':' || b == ',' || b == '}' || b == ']') {
+      ret true
+    }
+    if (a == '{' || a == '[' || a == ',' || a == ':') && b == '"' {
+      ret true
+    }
+  }
+  if typ == 4 {
+    if (a == ']' && b == '(') || (a == '!' && b == '[') { ret true }
+  }
+  ret false
+}
+fn punct_cost(typ:i64) -> i64 {
+  if typ == 3 { ret 1000 }
+  if typ == 1 { ret 950 }
+  ret 900
+}
+// the estimator: total milli-tokens for s as content type typ
+fn estimate_milli(s:[]u8, typ:i64) -> i64 {
+  total := 0
+  i := 0
+  for i < len(s) {
+    c := s[i]
+    if c >= 128 {
+      // one UTF-8 codepoint; cost by sequence length, invalid
+      // or stray continuation bytes cost a full token each
+      seq := 1
+      cost := 1000
+      if c >= 240 { seq = 4; cost = 1800 }
+      else if c >= 224 { seq = 3; cost = 1200 }
+      else if c >= 192 { seq = 2; cost = 1000 }
+      ok := i + seq <= len(s)
+      if ok {
+        for k in 1..seq {
+          if (i64(s[i + k]) & 192) != 128 { ok = false }
+        }
+      }
+      if ok { total += cost; i += seq }
+      else { total += 1000; i += 1 }
+    } else if is_alnum(c) || c == '_' {
+      // find run end: alnum, underscore, in-word apostrophes
+      j := i
+      for j < len(s) && (is_alnum(s[j]) || s[j] == '_' ||
+          (s[j] == 39 && j > i && is_letter(s[j - 1]) &&
+           j + 1 < len(s) && is_letter(s[j + 1]))) { j += 1 }
+      run_len := j - i
+      // opaque run (base64/hash): many short case segments.
+      // Real BPE chunks these ~3.3 chars/token, not 1/segment.
+      transitions := 0
+      prev_cls := 0 - 1
+      for k in i..j {
+        if is_alnum(s[k]) {
+          cls := class_of(s[k])
+          if prev_cls >= 0 && cls != prev_cls { transitions += 1 }
+          prev_cls = cls
+        }
+      }
+      if run_len >= 24 && transitions >= 8 &&
+         transitions * 4 > run_len {
+        total += run_len * 300
+      } else {
+        // segment scan with case/digit/underscore boundaries
+        eff_x2 := 0
+        letters := 0
+        upper := 0
+        digits := 0
+        contraction := false
+        prev := 0 - 1
+        for k in i..j {
+          cur := class_of(s[k])
+          boundary := false
+          if eff_x2 > 0 || contraction {
+            if cur == 3 && (letters > 0 || digits > 0) {
+              boundary = true
+            } else if cur == 4 {
+              boundary = true
+            } else if prev == 4 || prev == 3 {
+              boundary = false
+            } else if contraction && cur != 2 {
+              boundary = false
+            } else if (prev == 2 && cur != 2) ||
+                      (prev != 2 && cur == 2) {
+              boundary = true
+            } else if prev == 0 && cur == 1 {
+              boundary = true
+            } else if prev == 1 && cur == 1 && k + 1 < j &&
+                      is_lower(s[k + 1]) {
+              boundary = true
+            }
+          }
+          if boundary {
+            total += seg_cost(eff_x2, letters, upper,
+                              digits, contraction, typ)
+            eff_x2 = 0
+            letters = 0
+            upper = 0
+            digits = 0
+            contraction = false
+          }
+          if cur == 3 { eff_x2 += 1 }
+          else if cur == 4 { contraction = true }
+          else {
+            eff_x2 += 2
+            if cur == 2 { digits += 1 }
+            else {
+              letters += 1
+              if cur == 1 { upper += 1 }
+            }
+          }
+          prev = cur
+        }
+        total += seg_cost(eff_x2, letters, upper,
+                          digits, contraction, typ)
+      }
+      i = j
+    } else if c == 32 || c == 9 || c == 10 || c == 13 {
+      // whitespace run: a single space merges with the next
+      // token (free); indentation/newlines/tabs cost a fraction
+      spaces := 0
+      tabs := 0
+      newlines := 0
+      j := i
+      for j < len(s) && (s[j] == 32 || s[j] == 9 ||
+          s[j] == 10 || s[j] == 13) {
+        if s[j] == 32 { spaces += 1 }
+        else if s[j] == 9 { tabs += 1 }
+        else if s[j] == 10 { newlines += 1 }
+        j += 1
+      }
+      nl_cost := 350
+      if typ == 1 || typ == 2 { nl_cost = 500 }
+      if typ == 4 { nl_cost = 400 }
+      cost := newlines * nl_cost
+      if cost > 2000 { cost = 2000 }
+      if spaces > 1 || (spaces == 1 && newlines > 0) {
+        extra := spaces - 1
+        if newlines > 0 { extra = spaces }
+        sp := extra * 180
+        if typ == 3 { sp = extra * 120 }
+        if sp > 1200 { sp = 1200 }
+        cost += sp
+      }
+      if tabs > 0 {
+        tb := tabs * 400
+        if typ == 3 { tb = tabs * 300 }
+        if tb > 1200 { tb = 1200 }
+        cost += tb
+      }
+      total += cost
+      i = j
+    } else {
+      if merged3(s, i) { total += 1000; i += 3 }
+      else if merged2(s, i, typ) { total += 1000; i += 2 }
+      else { total += punct_cost(typ); i += 1 }
+    }
+  }
+  ret total
+}
+fn est_tokens(s:[]u8, typ:i64) -> i64 {
+  milli := estimate_milli(s, typ)
+  if milli == 0 { ret 0 }
+  n := (milli + 500) / 1000
+  if n == 0 { ret 1 }
+  ret n
+}
+fn range_low(est:i64, typ:i64) -> i64 {
+  if est == 0 { ret 0 }
+  lo := est * (100 - range_pct(typ)) / 100
+  if lo == 0 { ret 1 }
+  ret lo
+}
+fn range_high(est:i64, typ:i64) -> i64 {
+  if est == 0 { ret 0 }
+  ret (est * (100 + range_pct(typ)) + 99) / 100
+}
+// Unicode codepoints: bytes that are not UTF-8 continuations
+fn char_count(s:[]u8) -> i64 {
+  n := 0
+  for c in s {
+    if (i64(c) & 192) != 128 { n += 1 }
+  }
+  ret n
+}
+fn line_count(s:[]u8) -> i64 {
+  if len(s) == 0 { ret 0 }
+  n := 0
+  for c in s { if c == 10 { n += 1 } }
+  if s[len(s) - 1] != 10 { n += 1 }
+  ret n
+}
+fn print_fixed2(x100:i64) -> i64 !io {
+  print(x100 / 100)
+  print(".")
+  frac := x100 % 100
+  if frac < 10 { print("0") }
+  print(frac)
+  ret 0
+}
+fn print_fixed1(x10:i64) -> i64 !io {
+  print(x10 / 10)
+  print(".")
+  print(x10 % 10)
+  ret 0
+}
+fn print_json_string(s:[]u8) -> i64 !io {
+  digits := "0123456789abcdef"
+  print("\"")
+  for c in s {
+    if c == '"' { print("\\\"") }
+    else if c == '\\' { print("\\\\") }
+    else if c < 32 {
+      print("\\u00")
+      print(sub(digits, i64(c) / 16, i64(c) / 16 + 1))
+      print(sub(digits, i64(c) % 16, i64(c) % 16 + 1))
+    } else {
+      buf := alloc(u8, 1)
+      buf[0] = c
+      print(buf)
+    }
+  }
+  print("\"")
+  ret 0
+}
+fn report(label:[]u8, data:[]u8, typ:i64) -> i64 !io {
+  chars := char_count(data)
+  bytes := len(data)
+  lines := line_count(data)
+  est := est_tokens(data, typ)
+  lo := range_low(est, typ)
+  hi := range_high(est, typ)
+  cpt_x100 := 0
+  if est > 0 { cpt_x100 = (chars * 100 + est / 2) / est }
+  base_x10 := (chars * 10 + 2) / 4
+  if g_json {
+    print("{\"file\":")
+    print_json_string(label)
+    print(",\"type\":")
+    print_json_string(type_name(typ))
+    print(",\"chars\":")
+    print(chars)
+    print(",\"bytes\":")
+    print(bytes)
+    print(",\"lines\":")
+    print(lines)
+    print(",\"est_tokens\":")
+    print(est)
+    print(",\"range_low\":")
+    print(lo)
+    print(",\"range_high\":")
+    print(hi)
+    print(",\"range_pct\":")
+    print(range_pct(typ))
+    print(",\"chars_per_token\":")
+    print_fixed2(cpt_x100)
+    print(",\"chars_div_4\":")
+    print_fixed1(base_x10)
+    print("}\n")
+  } else {
+    print("file: ")
+    print(label)
+    print("\ntype: ")
+    print(type_name(typ))
+    print("\nchars: ")
+    print(chars)
+    print("\nbytes: ")
+    print(bytes)
+    print("\nlines: ")
+    print(lines)
+    print("\nest_tokens: ~")
+    print(est)
+    print(" (range ")
+    print(lo)
+    print("-")
+    print(hi)
+    print(", +/-")
+    print(range_pct(typ))
+    print("%)\nchars_per_token: ")
+    print_fixed2(cpt_x100)
+    print("\nchars_div_4: ")
+    print_fixed1(base_x10)
+    print("\n")
+  }
+  ret 0
+}
+fn expect_between(v:i64, lo:i64, hi:i64) -> i64 {
+  if v < lo || v > hi { ret 1 }
+  ret 0
+}
+fn selftest() -> i64 !io {
+  fails := 0
+  // empty and trivial prose
+  fails += expect_between(est_tokens("", 3), 0, 0)
+  fails += expect_between(est_tokens("Hello world", 3), 2, 2)
+  fails += expect_between(
+    est_tokens("The quick brown fox jumps over the lazy dog.", 3),
+    9, 12)
+  fails += expect_between(est_tokens("don't stop", 3), 3, 4)
+  // long words subword-chunk, but stay under chars/4
+  fails += expect_between(est_tokens("tokenization", 3), 2, 3)
+  fails += expect_between(
+    est_tokens("internationalization", 3), 3, 5)
+  // identifiers split on transitions
+  fails += expect_between(est_tokens("getUserName", 1), 3, 3)
+  fails += expect_between(est_tokens("XMLHttpRequest", 1), 3, 4)
+  fails += expect_between(
+    est_tokens("estimated_token_count", 1), 4, 6)
+  fails += expect_between(est_tokens("value2name", 1), 3, 4)
+  // digit chunking: 9 digits = 3 tokens
+  fails += expect_between(est_tokens("123456789", 3), 3, 3)
+  // merged operators count once each: a :: b -> c == d = 7
+  fails += expect_between(est_tokens("a::b->c==d", 1), 7, 7)
+  fails += expect_between(est_tokens("x===y&&z", 1), 5, 5)
+  // code and json samples in plausible BPE ranges, and json
+  // denser than the chars/4 baseline
+  fails += expect_between(
+    est_tokens("fn main() { println!(\"hi\"); }", 1), 10, 16)
+  js := "{\"name\": \"Alice\", \"age\": 30}"
+  fails += expect_between(est_tokens(js, 2), 11, 17)
+  if est_tokens(js, 2) * 4 <= char_count(js) { fails += 1 }
+  // non-ASCII: accented char, CJK run, emoji
+  fails += expect_between(est_tokens("café", 3), 2, 3)
+  if char_count("café") != 4 { fails += 1 }
+  if len("café") != 5 { fails += 1 }
+  fails += expect_between(est_tokens("你好世界", 3), 4, 8)
+  fails += expect_between(est_tokens("hi 🦉", 3), 2, 4)
+  // opaque base64-like run chunks, not one token per segment
+  fails += expect_between(
+    est_tokens("aGVsbG9Xb3JsZEhlbGxvV29ybGRIZWxsb1dvcmxk", 1),
+    8, 18)
+  // whitespace: indentation/newlines cost something, not much
+  fails += expect_between(
+    est_tokens("    return value + 1;\n", 1), 5, 8)
+  // chars/lines accounting
+  if line_count("") != 0 { fails += 1 }
+  if line_count("a\nb\n") != 2 { fails += 1 }
+  if line_count("a\nb") != 2 { fails += 1 }
+  // auto type: extension wins, else content sniff
+  if type_from_path("data.JSON") != 2 { fails += 1 }
+  if type_from_path("notes.md") != 4 { fails += 1 }
+  if type_from_path("main.rs") != 1 { fails += 1 }
+  if type_from_path("mystery.xyz") != 0 { fails += 1 }
+  if sniff_type(js) != 2 { fails += 1 }
+  if sniff_type("fn main() { let x = 1; return x; }") != 1 {
+    fails += 1
+  }
+  if sniff_type("# Title\n\n- one item\n- two item\n") != 4 {
+    fails += 1
+  }
+  if sniff_type("the quick brown fox jumps over the lazy dog") != 3 {
+    fails += 1
+  }
+  if resolve_type("x.json", "plain words here", 0) != 2 { fails += 1 }
+  if resolve_type("", js, 0) != 2 { fails += 1 }
+  if resolve_type("x.json", js, 3) != 3 { fails += 1 }
+  // ranges bracket the estimate and widen by type
+  if range_low(100, 3) != 88 || range_high(100, 3) != 112 {
+    fails += 1
+  }
+  if range_low(100, 1) != 82 || range_high(100, 1) != 118 {
+    fails += 1
+  }
+  if range_low(0, 1) != 0 || range_high(0, 1) != 0 { fails += 1 }
+  if fails == 0 {
+    print("selftest: all passed\n")
+    ret 0
+  }
+  eprint("selftest: failures\n")
+  ret 1
+}
+fn usage() -> i64 !io {
+  eprint("usage: tokcount [FILE|-] [--type code|json|prose|md|auto] [--json]\n")
+  eprint("       tokcount --selftest | --version | --help\n")
+  ret 2
+}
+fn help() -> i64 !io {
+  print("tokcount — calibrated BPE-token estimator (heuristic)\n")
+  print("usage: tokcount [FILE|-] [--type code|json|prose|md|auto] [--json]\n")
+  print("       tokcount --selftest | --version | --help\n")
+  print("  stdin if no FILE (or FILE is -). --type auto (default)\n")
+  print("  picks by extension, else sniffs content (json braces/\n")
+  print("  quoted keys, markdown headings/fences/lists, code\n")
+  print("  punctuation density, else prose).\n")
+  print("Model: alnum segments split at case/digit/underscore\n")
+  print("transitions, ~1 token per segment to 6 chars then subword\n")
+  print("slope (steeper for code/json); digits chunk by 3;\n")
+  print("punctuation ~1 each, merged pairs (:: -> == () ...) count\n")
+  print("1; whitespace mostly free, indent/newlines a fraction;\n")
+  print("non-ASCII ~1-1.8 tokens per codepoint by UTF-8 length.\n")
+  print("Honesty: this is NOT a real tokenizer. Ratios are\n")
+  print("heuristic estimates; the range (+/-12% prose, +/-15%\n")
+  print("md/json, +/-18% code) is the error bar to budget with.\n")
+  print("chars_div_4 is the naive baseline, for comparison.\n")
+  ret 0
+}
+fn main() -> i64 !io {
+  path := ""
+  have_input := false
+  i := 1
+  for i < nargs() {
+    a := arg(i)
+    if eq(a, "--version") { print("tokcount 0.4.0\n"); ret 0 }
+    else if eq(a, "--selftest") { ret selftest() }
+    else if eq(a, "--help") || eq(a, "-h") { ret help() }
+    else if eq(a, "--json") { g_json = true }
+    else if eq(a, "--type") {
+      i += 1
+      if i >= nargs() { ret usage() }
+      g_req_type = parse_type(arg(i))
+      if g_req_type < 0 { ret usage() }
+    }
+    else if starts(a, "--type=") {
+      g_req_type = parse_type(sub(a, 7, len(a)))
+      if g_req_type < 0 { ret usage() }
+    }
+    else if eq(a, "-") {
+      if have_input { ret usage() }
+      have_input = true
+    }
+    else if len(a) > 1 && a[0] == '-' { ret usage() }
+    else {
+      if have_input { ret usage() }
+      path = a
+      have_input = true
+    }
+    i += 1
+  }
+  data := ""
+  label := "stdin"
+  if len(path) > 0 {
+    label = path
+    r := tryreadfile(path)
+    match r {
+      Ok(text) => { data = text }
+      Err(code) => {
+        eprint("tokcount: cannot read file\n")
+        ret 1
+      }
+    }
+  } else {
+    buf := alloc(u8, 16777216)
+    n := 0
+    for true {
+      got := read(0, addr(buf) + n, len(buf) - n)
+      if got <= 0 { break }
+      n += got
+      if n >= len(buf) { break }
+    }
+    data = sub(buf, 0, n)
+  }
+  typ := resolve_type(path, data, g_req_type)
+  ret report(label, data, typ)
+}

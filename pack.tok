@@ -758,7 +758,7 @@ fn fnv_hex() -> []u8 {
 }
 fn cache_key(root:[]u8, budget:i64) -> []u8 !io {
   fnv_reset()
-  fnv_bytes("tokpack-cache-v1 0.3.0")
+  fnv_bytes("tokpack-cache-v1 0.4.0")
   fnv_byte(0); fnv_bytes(root)
   fnv_byte(0); fnv_bytes(sub(g_query, 0, g_query_len))
   fnv_byte(0); fnv_num(budget)
@@ -781,7 +781,7 @@ fn cache_key(root:[]u8, budget:i64) -> []u8 !io {
 // field-by-field from the state file itself).
 fn options_key(root:[]u8, budget:i64) -> []u8 {
   fnv_reset()
-  fnv_bytes("tokpack-state-v1 0.3.0")
+  fnv_bytes("tokpack-state-v1 0.4.0")
   fnv_byte(0); fnv_bytes(root)
   fnv_byte(0); fnv_bytes(sub(g_query, 0, g_query_len))
   fnv_byte(0); fnv_num(budget)
@@ -878,7 +878,7 @@ fn state_matches(data:[]u8) -> bool {
 }
 fn delta_key(root:[]u8, budget:i64) -> []u8 {
   fnv_reset()
-  fnv_bytes("tokpack-delta-v1 0.3.0")
+  fnv_bytes("tokpack-delta-v1 0.4.0")
   fnv_byte(0); fnv_bytes(root)
   fnv_byte(0); fnv_bytes(sub(g_query, 0, g_query_len))
   fnv_byte(0); fnv_num(budget)
@@ -1275,7 +1275,7 @@ fn main() -> i64 !io {
   i := 1
   for i < nargs() {
     a := arg(i)
-    if eq(a, "--version") { print("tokpack 0.3.0\n"); ret 0 }
+    if eq(a, "--version") { print("tokpack 0.4.0\n"); ret 0 }
     else if eq(a, "--help") || eq(a, "-h") { usage(); ret 0 }
     else if eq(a, "--selftest") {
       fails := selftest_core()

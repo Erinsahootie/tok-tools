@@ -22,6 +22,9 @@ Written with the Python standard library only: no SDK, no
 | `tokweb` | Webpage HTML -> clean markdown + token saving | Read the article, not the nav/scripts/markup |
 | `tokfmt`/`toklint`/`tokdeps` | Format, lint, module graph+cycles | Clean code, tiny findings |
 | `tokbench`/`tokdoc`/`toksemdiff` | Benchmark, API docs, semantic diff | Numbers/API/review without raw output |
+| `tokjson`/`tokpin`/`tokdedup` | Columnar JSON / prefix-cache guard / history tombstones | Payloads, prompts, transcripts without repeats |
+| `tokread`/`tokskel`/`tokslice` | Re-read stub/diff, skeleton, one-symbol fetch | Never pay twice for the same file |
+| `tokgrep`/`tokcount`/`tokstate` | Compact grep, calibrated count, handoff checkpoint | Search/count/restart small |
 | `tok_compile` | Tok source → RISC-V or x86-64 assembly | See exactly what Tok code becomes |
 | `tok_run` | Compile + run Tok natively, timeout, exit code | Verify Tok code instead of asserting it works |
 | `tok_reference` | Slice of the Tok-for-AI book by topic | Learn Tok on demand; the DO NOT EMIT list is load-bearing |
@@ -33,7 +36,7 @@ Needs Python 3, `clang`, and sibling checkouts:
 ```sh
 git clone https://github.com/Erinsahootie/tok-lang
 git clone https://github.com/Erinsahootie/tok-tools
-cd tok-tools && ./build.sh        # builds all nineteen Tok tools
+cd tok-tools && ./build.sh        # builds all twenty-five Tok tools
 python3 mcp/tests/test_mcp.py     # protocol/tool checks
 ```
 

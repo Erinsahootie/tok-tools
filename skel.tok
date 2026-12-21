@@ -1,0 +1,1365 @@
+// tokskel — file skeleton: signatures only, bodies elided.
+// Reading a whole source file to learn its shape burns context;
+// tokskel prints one line per declaration —
+//   path:START-END signature { ... }
+// — with the exact line range a follow-up tokslice (or editor)
+// needs to fetch just that body. Heuristic parsing for Rust,
+// Tok, Python, JS/TS, Go and C-ish languages; see tokskel.md.
+// Usage: tokskel FILE... [--no-header]   ("-" reads stdin)
+//        tokskel --selftest | --version | --help
+g_header := true
+
+extern fn read(fd:i32, ptr:i64, n:i64) -> i64 !io
+
+g_data := ""
+g_path := ""
+g_is_py := false
+g_is_js := false
+g_is_go := false
+g_nlines := 0
+g_lo := alloc(i64, 500000)
+g_hi := alloc(i64, 500000)
+g_syms := 0
+g_s_start := alloc(i64, 200000)
+g_s_end := alloc(i64, 200000)
+g_s_sigoff := alloc(i64, 200000)
+g_s_sigcut := alloc(i64, 200000)
+g_s_kind := alloc(i64, 200000)
+g_s_nameoff := alloc(i64, 200000)
+g_s_namelen := alloc(i64, 200000)
+g_overflow := false
+g_out := alloc(u8, 16777216)
+g_out_len := 0
+g_out_overflow := false
+g_sig_cut := 0
+g_sig_kind := 3
+g_end_li := 0
+g_in_block := false
+g_in_triple := 0
+g_in_template := false
+g_name_off := 0
+g_name_len := 0
+
+fn eq(a:[]u8, b:[]u8) -> bool {
+  if len(a) != len(b) { ret false }
+  for i in 0..len(a) { if a[i] != b[i] { ret false } }
+  ret true
+}
+fn starts(s:[]u8, p:[]u8) -> bool {
+  if len(s) < len(p) { ret false }
+  for i in 0..len(p) { if s[i] != p[i] { ret false } }
+  ret true
+}
+fn is_alpha(c:u8) -> bool {
+  ret (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+fn is_digit(c:u8) -> bool { ret c >= '0' && c <= '9' }
+fn is_ident_start(c:u8) -> bool {
+  ret is_alpha(c) || c == '_' || c == '$' || c >= 128
+}
+fn is_ident_char(c:u8) -> bool {
+  ret is_ident_start(c) || is_digit(c)
+}
+fn is_space_c(c:u8) -> bool { ret c == 32 || c == 9 || c == 13 }
+fn contains(s:[]u8, needle:[]u8) -> bool {
+  if len(needle) == 0 || len(needle) > len(s) { ret false }
+  for i in 0..len(s) - len(needle) + 1 {
+    if eq(sub(s, i, i + len(needle)), needle) { ret true }
+  }
+  ret false
+}
+fn out_c(c:u8) {
+  if g_out_len < len(g_out) {
+    g_out[g_out_len] = c
+    g_out_len += 1
+  } else {
+    g_out_overflow = true
+  }
+}
+fn out_s(s:[]u8) { for c in s { out_c(c) } }
+fn out_i64(n:i64) {
+  v := n
+  if v < 0 { out_c('-'); v = 0 - v }
+  if v == 0 { out_c('0'); ret; }
+  buf := alloc(u8, 32)
+  k := 0
+  for v > 0 {
+    buf[k] = u8(48 + v % 10)
+    k += 1
+    v = v / 10
+  }
+  for k > 0 { k -= 1; out_c(buf[k]) }
+}
+fn digits_of(n:i64) -> i64 {
+  v := n
+  d := 1
+  if v < 0 { d = 2; v = 0 - v }
+  for v >= 10 { v = v / 10; d += 1 }
+  ret d
+}
+fn ends_with_ext(path:[]u8, ext:[]u8) -> bool {
+  if len(path) < len(ext) { ret false }
+  ret eq(sub(path, len(path) - len(ext), len(path)), ext)
+}
+fn set_lang(path:[]u8) {
+  g_is_py = ends_with_ext(path, ".py") ||
+            ends_with_ext(path, ".pyi")
+  g_is_js = ends_with_ext(path, ".js") ||
+            ends_with_ext(path, ".ts") ||
+            ends_with_ext(path, ".mjs") ||
+            ends_with_ext(path, ".cjs") ||
+            ends_with_ext(path, ".jsx") ||
+            ends_with_ext(path, ".tsx")
+  g_is_go = ends_with_ext(path, ".go")
+}
+fn split_lines() {
+  g_nlines = 0
+  i := 0
+  n := len(g_data)
+  for i < n {
+    if g_nlines >= len(g_lo) { g_overflow = true; ret; }
+    start := i
+    for i < n && g_data[i] != 10 { i += 1 }
+    hi := i
+    if hi > start && g_data[hi - 1] == 13 { hi -= 1 }
+    g_lo[g_nlines] = start
+    g_hi[g_nlines] = hi
+    g_nlines += 1
+    i += 1
+  }
+}
+fn trim_lo(li:i64) -> i64 {
+  p := g_lo[li]
+  for p < g_hi[li] && is_space_c(g_data[p]) { p += 1 }
+  ret p
+}
+fn trim_hi(li:i64) -> i64 {
+  p := g_hi[li]
+  for p > g_lo[li] && is_space_c(g_data[p - 1]) { p -= 1 }
+  ret p
+}
+fn indent_of(li:i64) -> i64 {
+  n := 0
+  p := g_lo[li]
+  for p < g_hi[li] && is_space_c(g_data[p]) {
+    if g_data[p] == 9 { n += 4 } else { n += 1 }
+    p += 1
+  }
+  ret n
+}
+fn is_blank(li:i64) -> bool { ret trim_lo(li) >= trim_hi(li) }
+fn skip_ws(p:i64, hi:i64) -> i64 {
+  q := p
+  for q < hi && is_space_c(g_data[q]) { q += 1 }
+  ret q
+}
+fn word_end(p:i64, hi:i64) -> i64 {
+  if p >= hi || !is_ident_start(g_data[p]) { ret p }
+  q := p + 1
+  for q < hi && is_ident_char(g_data[q]) { q += 1 }
+  ret q
+}
+fn word_is(p:i64, e:i64, w:[]u8) -> bool {
+  ret eq(sub(g_data, p, e), w)
+}
+fn starts_at(p:i64, hi:i64, w:[]u8) -> bool {
+  if p + len(w) > hi { ret false }
+  ret eq(sub(g_data, p, p + len(w)), w)
+}
+// Skip a balanced (...)/[...]/{...} starting at p (data-wide,
+// strings and comments skipped). Returns just past the closer,
+// or len(g_data) if unbalanced.
+fn skip_balanced(p:i64, open_c:u8, close_c:u8) -> i64 {
+  depth := 0
+  i := p
+  n := len(g_data)
+  for i < n {
+    c := g_data[i]
+    if c == '/' && i + 1 < n && g_data[i + 1] == '/' {
+      for i < n && g_data[i] != 10 { i += 1 }
+    } else if c == '/' && i + 1 < n && g_data[i + 1] == '*' {
+      i += 2
+      for i + 1 < n &&
+          !(g_data[i] == '*' && g_data[i + 1] == '/') { i += 1 }
+      i += 2
+    } else if c == 34 || c == 96 {
+      q := c
+      i += 1
+      for i < n && g_data[i] != q && g_data[i] != 10 {
+        if g_data[i] == 92 { i += 1 }
+        i += 1
+      }
+      i += 1
+    } else if c == 39 && is_char_lit(i) {
+      i += 1
+      for i < n && g_data[i] != 39 && g_data[i] != 10 {
+        if g_data[i] == 92 { i += 1 }
+        i += 1
+      }
+      i += 1
+    } else if c == open_c {
+      depth += 1
+      i += 1
+    } else if c == close_c {
+      depth -= 1
+      i += 1
+      if depth <= 0 { ret i }
+    } else {
+      i += 1
+    }
+  }
+  ret n
+}
+// A single quote starts a char literal only as 'x' or '\x';
+// otherwise it is a Rust lifetime ('a) or prose apostrophe.
+fn is_char_lit(p:i64) -> bool {
+  n := len(g_data)
+  if p + 2 < n && g_data[p + 2] == 39 { ret true }
+  if p + 3 < n && g_data[p + 1] == 92 && g_data[p + 3] == 39 {
+    ret true
+  }
+  ret false
+}
+fn skip_generics(p:i64, hi:i64) -> i64 {
+  if p >= hi || g_data[p] != '<' { ret p }
+  depth := 0
+  i := p
+  for i < hi {
+    if g_data[i] == '<' { depth += 1 }
+    if g_data[i] == '>' {
+      depth -= 1
+      if depth <= 0 { ret i + 1 }
+    }
+    i += 1
+  }
+  ret hi
+}
+// Line index of the '}' matching the '{' at open_pos.
+fn brace_end_line(open_pos:i64) -> i64 {
+  depth := 0
+  i := open_pos
+  n := len(g_data)
+  li := 0
+  for li < g_nlines && g_hi[li] <= open_pos { li += 1 }
+  for i < n {
+    c := g_data[i]
+    if c == 10 {
+      li += 1
+      i += 1
+    } else if c == '/' && i + 1 < n && g_data[i + 1] == '/' {
+      for i < n && g_data[i] != 10 { i += 1 }
+    } else if c == '#' && g_is_py {
+      for i < n && g_data[i] != 10 { i += 1 }
+    } else if c == '/' && i + 1 < n && g_data[i + 1] == '*' {
+      i += 2
+      for i < n &&
+          !(g_data[i] == '*' && i + 1 < n &&
+            g_data[i + 1] == '/') {
+        if g_data[i] == 10 { li += 1 }
+        i += 1
+      }
+      i += 2
+    } else if c == 34 || c == 96 {
+      q := c
+      i += 1
+      for i < n && g_data[i] != q {
+        if g_data[i] == 92 { i += 1 }
+        if i < n && g_data[i] == 10 { li += 1 }
+        i += 1
+      }
+      i += 1
+    } else if c == 39 && is_char_lit(i) {
+      i += 1
+      for i < n && g_data[i] != 39 && g_data[i] != 10 {
+        if g_data[i] == 92 { i += 1 }
+        i += 1
+      }
+      i += 1
+    } else if c == '{' {
+      depth += 1
+      i += 1
+    } else if c == '}' {
+      depth -= 1
+      i += 1
+      if depth <= 0 {
+        if li >= g_nlines { ret g_nlines - 1 }
+        ret li
+      }
+    } else {
+      i += 1
+    }
+  }
+  if g_nlines == 0 { ret 0 }
+  ret g_nlines - 1
+}
+fn python_end_line(start_li:i64) -> i64 {
+  base := indent_of(start_li)
+  last := start_li
+  li := start_li + 1
+  for li < g_nlines {
+    if is_blank(li) {
+      li += 1
+    } else if indent_of(li) > base {
+      last = li
+      li += 1
+    } else {
+      break
+    }
+  }
+  ret last
+}
+fn next_nonblank(li:i64) -> i64 {
+  q := li
+  for q < g_nlines && is_blank(q) { q += 1 }
+  if q >= g_nlines { ret 0 - 1 }
+  ret q
+}
+fn line_starts_word(li:i64, w:[]u8) -> bool {
+  p := trim_lo(li)
+  ret word_is(p, word_end(p, g_hi[li]), w)
+}
+// Find where a signature ends and where its body ends.
+// mode 2 = Python def/class (colon, then indent block);
+// otherwise brace body, ';' declaration, or plain lines.
+// Sets g_sig_cut (offset), g_sig_kind (1 brace, 2 python,
+// 3 plain) and g_end_li. Continuation to the next line only
+// on open brackets, a trailing operator/comma, or a next line
+// starting with '{', 'where', '|' or '.' — so a semicolon-less
+// const never swallows the following function.
+fn find_end(sig_li:i64, mode:i64) {
+  g_sig_kind = 3
+  g_end_li = sig_li
+  g_sig_cut = trim_hi(sig_li)
+  depth := 0
+  li := sig_li
+  last := sig_li
+  for li < g_nlines && li < sig_li + 40 {
+    last = li
+    p := g_lo[li]
+    hi := g_hi[li]
+    stop := false
+    for p < hi && !stop {
+      c := g_data[p]
+      if c == '/' && p + 1 < hi && g_data[p + 1] == '/' {
+        p = hi
+      } else if c == '#' && g_is_py {
+        p = hi
+      } else if c == '/' && p + 1 < hi && g_data[p + 1] == '*' {
+        p += 2
+        for p + 1 < hi &&
+            !(g_data[p] == '*' && g_data[p + 1] == '/') { p += 1 }
+        p += 2
+      } else if c == 34 || c == 96 {
+        q := c
+        p += 1
+        for p < hi && g_data[p] != q {
+          if g_data[p] == 92 { p += 1 }
+          p += 1
+        }
+        p += 1
+      } else if c == 39 && is_char_lit(p) {
+        p += 1
+        for p < hi && g_data[p] != 39 {
+          if g_data[p] == 92 { p += 1 }
+          p += 1
+        }
+        p += 1
+      } else if c == '(' || c == '[' {
+        depth += 1
+        p += 1
+      } else if c == ')' || c == ']' {
+        if depth > 0 { depth -= 1 }
+        p += 1
+      } else if mode == 2 && c == '{' {
+        depth += 1
+        p += 1
+      } else if mode == 2 && c == '}' {
+        if depth > 0 { depth -= 1 }
+        p += 1
+      } else if mode == 2 && c == ':' && depth == 0 {
+        g_sig_cut = p + 1
+        g_sig_kind = 2
+        g_end_li = python_end_line(sig_li)
+        ret;
+      } else if mode != 2 && c == '{' && depth == 0 {
+        g_sig_cut = p
+        g_sig_kind = 1
+        g_end_li = brace_end_line(p)
+        ret;
+      } else if mode != 2 && c == ';' && depth == 0 {
+        g_sig_cut = p + 1
+        g_sig_kind = 3
+        g_end_li = li
+        ret;
+      } else if mode != 2 && c == '}' && depth == 0 {
+        g_sig_cut = p
+        g_sig_kind = 3
+        g_end_li = li
+        ret;
+      } else {
+        p += 1
+      }
+    }
+    if li + 1 >= g_nlines { break }
+    if depth > 0 {
+      li += 1
+    } else if mode == 2 {
+      thi := trim_hi(li)
+      if thi > g_lo[li] && g_data[thi - 1] == 92 {
+        li += 1
+      } else {
+        break
+      }
+    } else {
+      thi := trim_hi(li)
+      cont := false
+      if thi > g_lo[li] {
+        last_c := g_data[thi - 1]
+        if last_c == ',' || last_c == '=' || last_c == '|' ||
+           last_c == '&' || last_c == '+' || last_c == '-' ||
+           last_c == '*' || last_c == '/' || last_c == '<' ||
+           last_c == '>' || last_c == ':' || last_c == '.' ||
+           last_c == '?' || last_c == '(' || last_c == '[' ||
+           last_c == 92 {
+          cont = true
+        }
+        // trailing continuation words: where/extends/...
+        wp := thi
+        for wp > g_lo[li] && is_ident_char(g_data[wp - 1]) {
+          wp -= 1
+        }
+        if word_is(wp, thi, "where") ||
+           word_is(wp, thi, "extends") ||
+           word_is(wp, thi, "implements") ||
+           word_is(wp, thi, "throws") ||
+           word_is(wp, thi, "is") {
+          cont = true
+        }
+      }
+      if !cont {
+        nb := next_nonblank(li + 1)
+        if nb >= 0 {
+          np := trim_lo(nb)
+          if np < g_hi[nb] && g_data[np] == '{' { cont = true }
+          if nb == li + 1 {
+            if line_starts_word(nb, "where") { cont = true }
+            if np < g_hi[nb] &&
+               (g_data[np] == '|' || g_data[np] == '.') {
+              cont = true
+            }
+          }
+        }
+      }
+      if cont { li += 1 } else { break }
+    }
+  }
+  g_sig_cut = trim_hi(last)
+  g_sig_kind = 3
+  g_end_li = last
+  if mode == 2 { g_end_li = python_end_line(sig_li) }
+}
+fn record_symbol(sig_li:i64, name_off:i64, name_len:i64,
+                 mode:i64) {
+  if g_syms >= len(g_s_start) { g_overflow = true; ret; }
+  find_end(sig_li, mode)
+  start := sig_li
+  // pull in contiguous decorator/attribute lines above
+  for start > 0 {
+    prev := start - 1
+    pp := trim_lo(prev)
+    if pp < g_hi[prev] &&
+       (g_data[pp] == '@' || starts_at(pp, g_hi[prev], "#[")) &&
+       indent_of(prev) <= indent_of(sig_li) {
+      start = prev
+    } else {
+      break
+    }
+  }
+  g_s_start[g_syms] = start
+  g_s_end[g_syms] = g_end_li
+  g_s_sigoff[g_syms] = trim_lo(sig_li)
+  g_s_sigcut[g_syms] = g_sig_cut
+  g_s_kind[g_syms] = g_sig_kind
+  g_s_nameoff[g_syms] = name_off
+  g_s_namelen[g_syms] = name_len
+  g_syms += 1
+}
+// Parse an identifier at p (allowing Rust r#name and taking the
+// last :: or . segment). Returns end offset, or p if none;
+// name itself is left in g_name_off/g_name_len (no tuples).
+fn parse_name(p:i64, hi:i64) -> i64 {
+  q := p
+  if starts_at(q, hi, "r#") { q += 2 }
+  e := word_end(q, hi)
+  if e == q { ret p }
+  g_name_off = q
+  g_name_len = e - q
+  for true {
+    r := skip_ws(e, hi)
+    if starts_at(r, hi, "::") {
+      q2 := skip_ws(r + 2, hi)
+      if starts_at(q2, hi, "r#") { q2 += 2 }
+      e2 := word_end(q2, hi)
+      if e2 == q2 { break }
+      g_name_off = q2
+      g_name_len = e2 - q2
+      e = e2
+    } else if r < hi && g_data[r] == '.' &&
+              r + 1 < hi && is_ident_start(g_data[r + 1]) {
+      q2 := r + 1
+      e2 := word_end(q2, hi)
+      g_name_off = q2
+      g_name_len = e2 - q2
+      e = e2
+    } else {
+      break
+    }
+  }
+  ret e
+}
+fn is_control(w:[]u8) -> bool {
+  ret eq(w, "if") || eq(w, "for") || eq(w, "while") ||
+      eq(w, "switch") || eq(w, "catch") || eq(w, "return") ||
+      eq(w, "sizeof") || eq(w, "typeof") || eq(w, "new") ||
+      eq(w, "delete") || eq(w, "throw") || eq(w, "await") ||
+      eq(w, "yield") || eq(w, "case") || eq(w, "else") ||
+      eq(w, "do") || eq(w, "defer") || eq(w, "go") ||
+      eq(w, "select") || eq(w, "match") || eq(w, "using") ||
+      eq(w, "import") || eq(w, "from") || eq(w, "lock") ||
+      eq(w, "synchronized") || eq(w, "assert") ||
+      eq(w, "print") || eq(w, "println")
+}
+fn name_is_upper(off:i64, n:i64) -> bool {
+  if n < 2 { ret false }
+  letters := 0
+  for i in 0..n {
+    c := g_data[off + i]
+    if c >= 'A' && c <= 'Z' {
+      letters += 1
+    } else if !(is_digit(c) || c == '_') {
+      ret false
+    }
+  }
+  ret letters > 0
+}
+// C-ish function / JS-TS-Java method: [type...] name(params)
+// followed by '{', ';' (2+ prefix words: prototype), ':' or
+// '->' return type, or end of line with '{' on the next line.
+// A bare name(params); is a call, never a symbol. Records and
+// returns true on a match.
+fn try_c_function(li:i64, p:i64, thi:i64) -> bool {
+  paren := 0 - 1
+  i := p
+  for i < thi {
+    c := g_data[i]
+    if c == '(' { paren = i; break }
+    if c == ';' || c == '{' || c == '}' || c == '=' ||
+       c == 34 || c == '!' || c == '?' {
+      ret false
+    }
+    i += 1
+  }
+  if paren < 0 { ret false }
+  count := 0
+  last_off := 0
+  last_len := 0
+  first_word := ""
+  i = p
+  for i < paren {
+    c := g_data[i]
+    if is_ident_start(c) {
+      e := word_end(i, paren)
+      if count == 0 { first_word = sub(g_data, i, e) }
+      last_off = i
+      last_len = e - i
+      count += 1
+      i = e
+    } else if is_space_c(c) || c == '*' || c == '&' ||
+              c == '<' || c == '>' || c == ',' || c == ':' ||
+              c == '~' || c == '[' || c == ']' {
+      if c == ':' && !(i + 1 < paren && g_data[i + 1] == ':') &&
+         !(i > p && g_data[i - 1] == ':') {
+        ret false
+      }
+      i += 1
+    } else {
+      ret false
+    }
+  }
+  if count == 0 { ret false }
+  if is_control(first_word) { ret false }
+  if is_control(sub(g_data, last_off, last_off + last_len)) {
+    ret false
+  }
+  after := skip_balanced(paren, '(', ')')
+  // rest of the line the closing paren lands on
+  rli := li
+  for rli < g_nlines && g_hi[rli] < after { rli += 1 }
+  if rli >= g_nlines { ret false }
+  rp := skip_ws(after, g_hi[rli])
+  rhi := trim_hi(rli)
+  ok := false
+  if rp >= rhi {
+    if count >= 2 { ok = true }
+    nb := next_nonblank(rli + 1)
+    if nb >= 0 {
+      np := trim_lo(nb)
+      if np < g_hi[nb] && g_data[np] == '{' { ok = true }
+    }
+  } else if g_data[rp] == '{' {
+    ok = true
+  } else if g_data[rp] == ';' {
+    if count >= 2 { ok = true }
+  } else if g_data[rp] == ':' {
+    ok = true
+  } else if starts_at(rp, rhi, "->") {
+    if contains(sub(g_data, rp, rhi), "{") || count >= 2 {
+      ok = true
+    }
+    nb := next_nonblank(rli + 1)
+    if nb >= 0 {
+      np := trim_lo(nb)
+      if np < g_hi[nb] && g_data[np] == '{' { ok = true }
+    }
+  } else if g_data[rp] == '=' {
+    if count >= 2 { ok = true }
+  } else {
+    rw := sub(g_data, rp, word_end(rp, rhi))
+    if eq(rw, "const") || eq(rw, "override") ||
+       eq(rw, "noexcept") || eq(rw, "throws") ||
+       eq(rw, "where") || eq(rw, "final") {
+      ok = true
+    }
+    if g_is_go && count == 1 &&
+       (g_data[rp] == '(' || g_data[rp] == '*' ||
+        g_data[rp] == '[' || is_ident_start(g_data[rp])) {
+      ok = true
+    }
+  }
+  if !ok { ret false }
+  record_symbol(li, last_off, last_len, 1)
+  ret true
+}
+// C# property / bare "Type Name {" declaration.
+fn try_property(li:i64, p:i64, thi:i64) -> bool {
+  brace := 0 - 1
+  i := p
+  for i < thi {
+    if g_data[i] == '{' { brace = i; break }
+    if g_data[i] == '(' || g_data[i] == ';' ||
+       g_data[i] == '=' || g_data[i] == ':' {
+      ret false
+    }
+    i += 1
+  }
+  if brace < 0 { ret false }
+  count := 0
+  last_off := 0
+  last_len := 0
+  first_word := ""
+  i = p
+  for i < brace {
+    c := g_data[i]
+    if is_ident_start(c) {
+      e := word_end(i, brace)
+      if count == 0 { first_word = sub(g_data, i, e) }
+      last_off = i
+      last_len = e - i
+      count += 1
+      i = e
+    } else if is_space_c(c) || c == '*' || c == '&' ||
+              c == '<' || c == '>' || c == ',' {
+      i += 1
+    } else {
+      ret false
+    }
+  }
+  if count < 2 || is_control(first_word) { ret false }
+  record_symbol(li, last_off, last_len, 1)
+  ret true
+}
+fn is_modifier(w:[]u8) -> bool {
+  ret eq(w, "pub") || eq(w, "async") || eq(w, "unsafe") ||
+      eq(w, "extern") || eq(w, "export") || eq(w, "default") ||
+      eq(w, "declare") || eq(w, "abstract") ||
+      eq(w, "final") || eq(w, "inline") || eq(w, "virtual") ||
+      eq(w, "override") || eq(w, "sealed") ||
+      eq(w, "internal") || eq(w, "private") ||
+      eq(w, "protected") || eq(w, "public") ||
+      eq(w, "readonly") || eq(w, "get") || eq(w, "set") ||
+      eq(w, "open") || eq(w, "data") || eq(w, "partial") ||
+      eq(w, "constexpr") || eq(w, "consteval") ||
+      eq(w, "suspend") || eq(w, "ref")
+}
+fn detect(li:i64) {
+  tlo := trim_lo(li)
+  thi := trim_hi(li)
+  if tlo >= thi { ret; }
+  if starts_at(tlo, thi, "//") || starts_at(tlo, thi, "/*") ||
+     starts_at(tlo, thi, "*") {
+    ret;
+  }
+  if g_data[tlo] == '#' && !starts_at(tlo, thi, "#[") {
+    ret;
+  }
+  if starts_at(tlo, thi, "#[") { ret; }
+  indent := indent_of(li)
+  p := tlo
+  saw_pub := false
+  saw_mod := false
+  for true {
+    p = skip_ws(p, thi)
+    e := word_end(p, thi)
+    if e == p { break }
+    w := sub(g_data, p, e)
+    if !is_modifier(w) { break }
+    q := skip_ws(e, thi)
+    if q < thi && g_data[q] == '(' &&
+       (eq(w, "async") || eq(w, "get") || eq(w, "set")) {
+      break
+    }
+    if eq(w, "pub") || eq(w, "export") { saw_pub = true }
+    saw_mod = true
+    p = e
+    if eq(w, "pub") {
+      q2 := skip_ws(p, thi)
+      if q2 < thi && g_data[q2] == '(' {
+        p = skip_balanced(q2, '(', ')')
+        if p > thi { p = thi }
+      }
+    }
+    if eq(w, "extern") {
+      q3 := skip_ws(p, thi)
+      if q3 < thi && g_data[q3] == 34 {
+        q3 += 1
+        for q3 < thi && g_data[q3] != 34 { q3 += 1 }
+        p = q3 + 1
+        if p > thi { p = thi }
+      }
+    }
+  }
+  p = skip_ws(p, thi)
+  we := word_end(p, thi)
+  w := sub(g_data, p, we)
+  // fn / func / fun / def / function
+  if eq(w, "fn") || eq(w, "func") || eq(w, "fun") ||
+     eq(w, "def") || eq(w, "function") {
+    q := skip_ws(we, thi)
+    if q < thi && g_data[q] == '*' { q = skip_ws(q + 1, thi) }
+    if eq(w, "func") && q < thi && g_data[q] == '(' {
+      q = skip_balanced(q, '(', ')')
+      q = skip_ws(q, thi)
+    }
+    ne := parse_name(q, thi)
+    if ne == q { ret; }
+    mode := 1
+    if eq(w, "def") || g_is_py { mode = 2 }
+    record_symbol(li, g_name_off, g_name_len, mode)
+    ret;
+  }
+  // struct/enum/trait/class/interface and kin
+  if eq(w, "struct") || eq(w, "enum") || eq(w, "trait") ||
+     eq(w, "class") || eq(w, "interface") ||
+     eq(w, "union") || eq(w, "record") ||
+     eq(w, "protocol") || eq(w, "mod") ||
+     eq(w, "namespace") || eq(w, "module") ||
+     eq(w, "object") || eq(w, "extension") {
+    q := skip_ws(we, thi)
+    qw := sub(g_data, q, word_end(q, thi))
+    if eq(w, "enum") && (eq(qw, "class") || eq(qw, "struct")) {
+      q = skip_ws(word_end(q, thi), thi)
+    }
+    if eq(qw, "extends") || eq(qw, "implements") ||
+       eq(qw, "where") { ret; }
+    ne := parse_name(q, thi)
+    if ne == q { ret; }
+    name_off := g_name_off
+    name_len := g_name_len
+    // "struct Foo bar;" is a variable, not a declaration
+    r := skip_ws(skip_generics(ne, thi), thi)
+    for r < thi && (g_data[r] == '*' || g_data[r] == '&') {
+      r = skip_ws(r + 1, thi)
+    }
+    re := word_end(r, thi)
+    if re > r {
+      rw := sub(g_data, r, re)
+      if !eq(rw, "extends") && !eq(rw, "implements") &&
+         !eq(rw, "where") && !eq(rw, "is") &&
+         !eq(rw, "final") && !eq(rw, "for") {
+        s := skip_ws(re, thi)
+        if s < thi && (g_data[s] == ';' || g_data[s] == '=' ||
+                       g_data[s] == ',' || g_data[s] == '[') {
+          ret;
+        }
+      }
+    }
+    mode := 1
+    if g_is_py && eq(w, "class") { mode = 2 }
+    record_symbol(li, name_off, name_len, mode)
+    ret;
+  }
+  if eq(w, "impl") {
+    q := skip_ws(we, thi)
+    if q < thi && g_data[q] == '<' {
+      q = skip_ws(skip_generics(q, thi), thi)
+    }
+    // impl<T> Trait for Foo  ->  Foo ;  impl Foo  ->  Foo
+    name_q := q
+    scan := q
+    for scan < thi {
+      se := word_end(scan, thi)
+      if se > scan {
+        if word_is(scan, se, "for") {
+          name_q = skip_ws(se, thi)
+          break
+        }
+        scan = se
+      } else {
+        scan += 1
+      }
+    }
+    ne := parse_name(name_q, thi)
+    if ne == name_q { ret; }
+    record_symbol(li, g_name_off, g_name_len, 1)
+    ret;
+  }
+  if eq(w, "type") {
+    q := skip_ws(we, thi)
+    if q < thi && g_data[q] == '(' { ret; }
+    ne := parse_name(q, thi)
+    if ne == q { ret; }
+    record_symbol(li, g_name_off, g_name_len, 1)
+    ret;
+  }
+  if eq(w, "typedef") {
+    if contains(sub(g_data, p, thi), "{") {
+      q := skip_ws(we, thi)
+      qw := sub(g_data, q, word_end(q, thi))
+      if eq(qw, "struct") || eq(qw, "enum") ||
+         eq(qw, "union") {
+        q = skip_ws(word_end(q, thi), thi)
+      }
+      ne := parse_name(q, thi)
+      if ne == q { ret; }
+      record_symbol(li, g_name_off, g_name_len, 1)
+      ret;
+    }
+    last_off := 0
+    last_len := 0
+    scan := we
+    for scan < thi {
+      se := word_end(scan, thi)
+      if se > scan {
+        last_off = scan
+        last_len = se - scan
+        scan = se
+      } else {
+        scan += 1
+      }
+    }
+    if last_len == 0 { ret; }
+    record_symbol(li, last_off, last_len, 1)
+    ret;
+  }
+  if eq(w, "using") {
+    q := skip_ws(we, thi)
+    ne := parse_name(q, thi)
+    if ne == q { ret; }
+    r := skip_ws(ne, thi)
+    if r < thi && g_data[r] == '=' {
+      record_symbol(li, g_name_off, g_name_len, 1)
+    }
+    ret;
+  }
+  if eq(w, "macro_rules") {
+    q := skip_ws(we, thi)
+    if q < thi && g_data[q] == '!' { q = skip_ws(q + 1, thi) }
+    ne := parse_name(q, thi)
+    if ne == q { ret; }
+    record_symbol(li, g_name_off, g_name_len, 1)
+    ret;
+  }
+  // const / var / let / val / static
+  if eq(w, "const") || eq(w, "var") || eq(w, "let") ||
+     eq(w, "val") || eq(w, "static") {
+    if (eq(w, "static") || eq(w, "const")) && !g_is_py {
+      if try_c_function(li, p, thi) { ret; }
+    }
+    q := skip_ws(we, thi)
+    for true {
+      qw := sub(g_data, q, word_end(q, thi))
+      if eq(qw, "mut") || eq(qw, "final") ||
+         eq(qw, "readonly") {
+        q = skip_ws(word_end(q, thi), thi)
+      } else {
+        break
+      }
+    }
+    qw2 := sub(g_data, q, word_end(q, thi))
+    if eq(qw2, "fn") || eq(qw2, "function") ||
+       eq(qw2, "func") {
+      q2 := skip_ws(word_end(q, thi), thi)
+      if q2 < thi && g_data[q2] == '*' {
+        q2 = skip_ws(q2 + 1, thi)
+      }
+      ne := parse_name(q2, thi)
+      if ne == q2 { ret; }
+      record_symbol(li, g_name_off, g_name_len, 1)
+      ret;
+    }
+    if eq(w, "static") &&
+       (eq(qw2, "class") || eq(qw2, "interface") ||
+        eq(qw2, "struct")) {
+      q2 := skip_ws(word_end(q, thi), thi)
+      ne := parse_name(q2, thi)
+      if ne == q2 { ret; }
+      record_symbol(li, g_name_off, g_name_len, 1)
+      ret;
+    }
+    ne := parse_name(q, thi)
+    if ne == q { ret; }
+    name_off := g_name_off
+    name_len := g_name_len
+    r := skip_ws(ne, thi)
+    // const int MAX / static String NAME: second ident is name;
+    // const MAX: i64 / const x = 1 / Go const X int: first is.
+    if r < thi && is_ident_start(g_data[r]) && !g_is_go {
+      e2 := word_end(r, thi)
+      name_off = r
+      name_len = e2 - r
+    }
+    line := sub(g_data, tlo, thi)
+    is_func_val := contains(line, "=>") ||
+                   contains(line, "= function") ||
+                   contains(line, "= async")
+    emit := false
+    if indent == 0 || saw_pub || is_func_val { emit = true }
+    if eq(w, "static") { emit = true }
+    if eq(w, "const") && r < thi && g_data[r] == ':' {
+      emit = true
+    }
+    if saw_mod && eq(w, "static") { emit = true }
+    if !emit { ret; }
+    record_symbol(li, name_off, name_len, 1)
+    ret;
+  }
+  if is_control(w) { ret; }
+  // Go type-block inner: "Foo struct {" / "Bar interface {"
+  if we > p {
+    q := skip_ws(we, thi)
+    qw := sub(g_data, q, word_end(q, thi))
+    if eq(qw, "struct") || eq(qw, "interface") {
+      r := skip_ws(word_end(q, thi), thi)
+      if r >= thi || g_data[r] == '{' {
+        record_symbol(li, p, we - p, 1)
+        ret;
+      }
+    }
+  }
+  // assignment-shaped symbols
+  if we > p {
+    r := skip_ws(we, thi)
+    if starts_at(r, thi, ":=") {
+      if indent == 0 { record_symbol(li, p, we - p, 1) }
+      ret;
+    }
+    if r < thi && g_data[r] == '=' &&
+       !(r + 1 < thi && g_data[r + 1] == '=') {
+      rest := sub(g_data, r, thi)
+      if contains(rest, "=>") || contains(rest, "function") ||
+         contains(rest, "lambda") {
+        mode := 1
+        if g_is_py { mode = 3 }
+        record_symbol(li, p, we - p, mode)
+        ret;
+      }
+      if indent == 0 && name_is_upper(p, we - p) {
+        mode := 1
+        if g_is_py { mode = 3 }
+        record_symbol(li, p, we - p, mode)
+      }
+      ret;
+    }
+    if r < thi && g_data[r] == ':' && !g_is_py {
+      rest := sub(g_data, r, thi)
+      if contains(rest, "=>") {
+        record_symbol(li, p, we - p, 1)
+        ret;
+      }
+    }
+  }
+  if g_is_py { ret; }
+  if try_c_function(li, p, thi) { ret; }
+  if try_property(li, p, thi) { ret; }
+}
+// Track block comments / Python triple quotes / JS template
+// literals so fake declarations inside them are skipped.
+fn update_state(li:i64) {
+  p := g_lo[li]
+  hi := g_hi[li]
+  tlo := trim_lo(li)
+  if g_in_block == false && g_in_triple == 0 &&
+     g_in_template == false {
+    if starts_at(tlo, hi, "//") { ret; }
+    if g_is_py && tlo < hi && g_data[tlo] == '#' { ret; }
+  }
+  for p < hi {
+    c := g_data[p]
+    if g_in_block {
+      if c == '*' && p + 1 < hi && g_data[p + 1] == '/' {
+        g_in_block = false
+        p += 2
+      } else {
+        p += 1
+      }
+    } else if g_in_triple != 0 {
+      if c == u8(g_in_triple) && p + 2 < hi &&
+         g_data[p + 1] == c && g_data[p + 2] == c {
+        g_in_triple = 0
+        p += 3
+      } else {
+        p += 1
+      }
+    } else if g_in_template {
+      if c == 92 {
+        p += 2
+      } else if c == 96 {
+        g_in_template = false
+        p += 1
+      } else {
+        p += 1
+      }
+    } else if c == '/' && p + 1 < hi && g_data[p + 1] == '/' {
+      p = hi
+    } else if c == '#' && g_is_py {
+      p = hi
+    } else if c == '/' && p + 1 < hi && g_data[p + 1] == '*' &&
+              !g_is_py {
+      g_in_block = true
+      p += 2
+    } else if g_is_py && (c == 34 || c == 39) &&
+              p + 2 < hi && g_data[p + 1] == c &&
+              g_data[p + 2] == c {
+      g_in_triple = i64(c)
+      p += 3
+    } else if g_is_js && c == 96 {
+      g_in_template = true
+      p += 1
+    } else if c == 34 {
+      p += 1
+      for p < hi && g_data[p] != 34 {
+        if g_data[p] == 92 { p += 1 }
+        p += 1
+      }
+      p += 1
+    } else if c == 39 && is_char_lit(p) {
+      p += 1
+      for p < hi && g_data[p] != 39 {
+        if g_data[p] == 92 { p += 1 }
+        p += 1
+      }
+      p += 1
+    } else {
+      p += 1
+    }
+  }
+}
+fn scan(data:[]u8, path:[]u8) {
+  g_data = data
+  g_path = path
+  set_lang(path)
+  g_syms = 0
+  g_overflow = false
+  g_in_block = false
+  g_in_triple = 0
+  g_in_template = false
+  split_lines()
+  for li in 0..g_nlines {
+    if g_in_block || g_in_triple != 0 || g_in_template {
+      update_state(li)
+    } else {
+      detect(li)
+      update_state(li)
+    }
+  }
+}
+fn sym_name(i:i64) -> []u8 {
+  ret sub(g_data, g_s_nameoff[i],
+          g_s_nameoff[i] + g_s_namelen[i])
+}
+fn count_name(name:[]u8) -> i64 {
+  n := 0
+  for i in 0..g_syms {
+    if eq(sym_name(i), name) { n += 1 }
+  }
+  ret n
+}
+fn first_name(name:[]u8) -> i64 {
+  for i in 0..g_syms {
+    if eq(sym_name(i), name) { ret i }
+  }
+  ret 0 - 1
+}
+fn read_stdin() -> []u8 !io {
+  buf := alloc(u8, 16777216)
+  n := 0
+  for true {
+    got := read(0, addr(buf) + n, len(buf) - n)
+    if got <= 0 { break }
+    n += got
+    if n >= len(buf) { break }
+  }
+  ret sub(buf, 0, n)
+}
+// Shared in-memory samples for both tools' selftests.
+fn sample_rust() -> []u8 {
+  ret "// fn fake() {}\npub struct Point { x: i64, y: i64 }\n#[derive(Debug)]\npub enum Shape {\n  Circle(i64),\n  Rect(i64, i64),\n}\nimpl Shape {\n  pub fn area(&self) -> i64 {\n    let s = \"} not a brace\";\n    if true { ret 1 }\n    ret 0\n  }\n  fn helper(&self) -> i64 { ret 2 }\n}\npub async fn fetch(url: []u8) -> bool {\n  ret true\n}\nconst MAX: i64 = 42;\ng_count := 0\nfn main() -> i64 {\n  ret 0\n}\n"
+}
+fn sample_python() -> []u8 {
+  ret "import os\nMAX_SIZE = 10\n@decorator\ndef greet(name,\n          punct=\"!\"):\n    msg = \"hi } :\"\n    if name:\n        return msg + punct\n    return msg\n\nclass Greeter:\n    def greet(self):\n        return \"x\"\n    async def fetch(self):\n        return 1\ndef top():\n    return 2\n"
+}
+fn sample_js() -> []u8 {
+  ret "export interface Shape { area(): number; }\nexport class Circle implements Shape {\n  constructor(private r: number) {}\n  area(): number { return 3; }\n  handle = () => { return 1; };\n}\nexport const make = (r: number) => {\n  return new Circle(r);\n};\nfunction helper(x) {\n  return x + 1;\n}\nstatic int compute(int x) {\n  return x * 2;\n}\nconst LIMIT = 10;\n"
+}
+fn sample_go() -> []u8 {
+  ret "package main\ntype Server struct {\n  Addr string\n}\nfunc (s *Server) Start() error {\n  return nil\n}\nconst Port = 8080\n"
+}
+fn sample_c() -> []u8 {
+  ret "int add(int a,\n        int b)\n{\n  return a + b;\n}\nint proto(int x);\n"
+}
+
+// Append one symbol's signature, whitespace collapsed, capped
+// at 160 chars including the elision suffix.
+fn out_signature(i:i64) {
+  suffix := ""
+  if g_s_kind[i] == 1 { suffix = " { ... }" }
+  if g_s_kind[i] == 2 { suffix = " ..." }
+  budget := 160 - len(suffix)
+  written := 0
+  pending_space := false
+  truncated := false
+  p := g_s_sigoff[i]
+  for p < g_s_sigcut[i] {
+    c := g_data[p]
+    if is_space_c(c) || c == 10 {
+      if written > 0 { pending_space = true }
+    } else {
+      need := 1
+      if pending_space { need = 2 }
+      if written + need > budget {
+        truncated = true
+        break
+      }
+      if pending_space { out_c(32); written += 1 }
+      pending_space = false
+      out_c(c)
+      written += 1
+    }
+    p += 1
+  }
+  if truncated { out_s("...") }
+  out_s(suffix)
+}
+fn render_skel(path:[]u8) {
+  for i in 0..g_syms {
+    out_s(path)
+    out_c(':')
+    out_i64(g_s_start[i] + 1)
+    out_c('-')
+    out_i64(g_s_end[i] + 1)
+    out_c(32)
+    out_signature(i)
+    out_c(10)
+  }
+}
+fn selftest() -> i64 !io {
+  fails := 0
+  scan(sample_rust(), "x.rs")
+  if g_syms != 9 { fails += 1 }
+  if count_name("fake") != 0 { fails += 1 }
+  if count_name("Shape") != 2 { fails += 1 }
+  a := first_name("area")
+  if a < 0 || g_s_start[a] != 8 || g_s_end[a] != 12 {
+    fails += 1
+  }
+  s := first_name("Shape")
+  if s < 0 || g_s_start[s] != 2 || g_s_end[s] != 6 {
+    fails += 1
+  }
+  g_out_len = 0
+  g_out_overflow = false
+  render_skel("x.rs")
+  body := sub(g_out, 0, g_out_len)
+  if !contains(body,
+      "x.rs:9-13 pub fn area(&self) -> i64 { ... }") {
+    fails += 1
+  }
+  if !contains(body, "x.rs:3-7 pub enum Shape { ... }") {
+    fails += 1
+  }
+  if contains(body, "not a brace") { fails += 1 }
+  if contains(body, "Circle(i64)") { fails += 1 }
+  if !contains(body, "x.rs:19-19 const MAX: i64 = 42;") {
+    fails += 1
+  }
+  scan(sample_python(), "x.py")
+  if g_syms != 6 { fails += 1 }
+  gr := first_name("greet")
+  if gr < 0 || g_s_start[gr] != 2 || g_s_end[gr] != 8 {
+    fails += 1
+  }
+  if count_name("greet") != 2 { fails += 1 }
+  cl := first_name("Greeter")
+  if cl < 0 || g_s_start[cl] != 10 || g_s_end[cl] != 14 {
+    fails += 1
+  }
+  g_out_len = 0
+  render_skel("x.py")
+  body2 := sub(g_out, 0, g_out_len)
+  if !contains(body2, "x.py:3-9 def greet(name, punct=\"!\"): ...") {
+    fails += 1
+  }
+  if contains(body2, "return msg") { fails += 1 }
+  scan(sample_js(), "x.ts")
+  if g_syms != 9 { fails += 1 }
+  mk := first_name("make")
+  if mk < 0 || g_s_start[mk] != 6 || g_s_end[mk] != 8 {
+    fails += 1
+  }
+  if first_name("constructor") < 0 { fails += 1 }
+  if first_name("handle") < 0 { fails += 1 }
+  if first_name("compute") < 0 { fails += 1 }
+  scan(sample_go(), "x.go")
+  if g_syms != 3 { fails += 1 }
+  st := first_name("Start")
+  if st < 0 || g_s_start[st] != 4 || g_s_end[st] != 6 {
+    fails += 1
+  }
+  scan(sample_c(), "x.c")
+  if g_syms != 2 { fails += 1 }
+  ad := first_name("add")
+  if ad < 0 || g_s_start[ad] != 0 || g_s_end[ad] != 4 {
+    fails += 1
+  }
+  g_out_len = 0
+  render_skel("x.c")
+  if !contains(sub(g_out, 0, g_out_len),
+      "x.c:1-5 int add(int a, int b) { ... }") {
+    fails += 1
+  }
+  scan("", "x.rs")
+  if g_syms != 0 { fails += 1 }
+  if fails == 0 {
+    print("selftest: all passed\n")
+    ret 0
+  }
+  eprint("selftest: failures\n")
+  ret 1
+}
+fn usage() -> i64 !io {
+  eprint("usage: tokskel FILE... [--no-header]\n")
+  eprint("       tokskel --selftest | --version | --help\n")
+  ret 2
+}
+fn help() -> i64 !io {
+  print("tokskel — signatures only, bodies elided, with line ranges.\n")
+  print("usage: tokskel FILE... [--no-header]   (\"-\" reads stdin)\n")
+  print("       tokskel --selftest | --version | --help\n")
+  print("  one line per declaration: path:START-END signature { ... }\n")
+  print("  fetch a body afterwards with: tokslice FILE:SYMBOL\n")
+  print("  --no-header  omit the '# tok-skel ...' stats header line\n")
+  ret 0
+}
+fn main() -> i64 !io {
+  files := 0
+  readable := 0
+  errors := 0
+  raw_chars := 0
+  total_syms := 0
+  g_out_len = 0
+  g_out_overflow = false
+  i := 1
+  for i < nargs() {
+    a := arg(i)
+    if eq(a, "--version") { print("tokskel 0.4.0\n"); ret 0 }
+    else if eq(a, "--selftest") { ret selftest() }
+    else if eq(a, "--help") || eq(a, "-h") { ret help() }
+    else if eq(a, "--no-header") { g_header = false }
+    else if len(a) > 1 && a[0] == '-' { ret usage() }
+    else {
+      files += 1
+      data := ""
+      ok := true
+      if eq(a, "-") {
+        data = read_stdin()
+      } else {
+        r := tryreadfile(a)
+        match r {
+          Ok(text) => { data = text }
+          Err(code) => { ok = false }
+        }
+      }
+      if !ok {
+        eprint("tokskel: cannot read ")
+        eprint(a)
+        eprint("\n")
+        errors += 1
+      } else {
+        readable += 1
+        raw_chars += len(data)
+        scan(data, a)
+        if g_overflow {
+          eprint("tokskel: too many lines/symbols in ")
+          eprint(a)
+          eprint("\n")
+          errors += 1
+        } else {
+          total_syms += g_syms
+          render_skel(a)
+        }
+      }
+    }
+    i += 1
+  }
+  if files == 0 { ret usage() }
+  if g_out_overflow {
+    eprint("tokskel: skeleton too large (16 MiB limit)\n")
+    ret 1
+  }
+  if readable == 0 { ret 1 }
+  if g_header {
+    // header length feeds out_chars; iterate to a fixed point
+    body_len := g_out_len
+    out_chars := body_len
+    saved := 0
+    for iter in 0..6 {
+      if raw_chars > 0 {
+        if out_chars <= raw_chars {
+          saved = (raw_chars - out_chars) * 100 / raw_chars
+        } else {
+          saved = 0 - (out_chars - raw_chars) * 100 / raw_chars
+        }
+      }
+      header_len := len("# tok-skel files=") + digits_of(files) +
+        len(" symbols=") + digits_of(total_syms) +
+        len(" raw_chars=") + digits_of(raw_chars) +
+        len(" out_chars=") + digits_of(out_chars) +
+        len(" saved~") + digits_of(saved) + len("%\n")
+      out_chars = body_len + header_len
+    }
+    print("# tok-skel files=")
+    print(files)
+    print(" symbols=")
+    print(total_syms)
+    print(" raw_chars=")
+    print(raw_chars)
+    print(" out_chars=")
+    print(out_chars)
+    print(" saved~")
+    print(saved)
+    print("%\n")
+  }
+  print(sub(g_out, 0, g_out_len))
+  if errors > 0 { ret 1 }
+  ret 0
+}

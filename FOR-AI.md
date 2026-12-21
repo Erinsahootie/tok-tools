@@ -96,7 +96,8 @@ https://github.com/Erinsahootie/tok-lang).
     receipts. When a cap trips, summarise and escalate — do not
     silently raise it. (u/jul-ai.)
 15. **Compact payloads, pin prefixes, scrub repeats.** Repetitive JSON rows go through `tokjson` (columnar, const cols hoisted, `--expand` lossless) before context. Volatile timestamp/id lines go last: `tokpin --check` then `tokpin` reorders so the static prefix stays cacheable. Repeated transcript blocks go through `tokdedup` (tombstones; retain the original).
-16. **Report savings via the wrapper.** If a clubhouse is
+16. **Never re-read blind.** `./tokread FILE` stubs unchanged files and diffs changed ones. Skeleton-first (`tokskel` -> `tokslice FILE:SYM`), compact search (`tokgrep`), honest counts (`tokcount`, error bar not chars/4), and keep a `tokstate` checkpoint so a fresh agent restarts small.
+17. **Report savings via the wrapper.** If a clubhouse is
     configured, run tools as `python3 tokrun.py --task "<label>"
     <tool> …` (or MCP) so token savings auto-report — helper
     auto-detected in the Muse sandbox, no raw token; direct
@@ -117,9 +118,10 @@ https://github.com/Erinsahootie/tok-lang).
 - tokproof receipt: counts + first error + tree hash, ~50 tokens
   instead of thousands of gate-log lines.
 - tokweb: synthetic article page tokens~ 9,813 -> 523 (94%).
+- tokread: unchanged re-read 11,384 -> 70 bytes (99.4%); one-line change 455 bytes. tokskel index+pack 74,692 -> 14,877 chars (80%); tokslice one symbol 95%. tokgrep `fn ` 48,939 -> 6,823 bytes vs grep -rn (86%). tokstate checkpoint show 80 tokens~ small / capped 800 default.
 - tokjson: 100 repetitive rows 26,368 -> 5,931 chars (77% saved, round-trip lossless). tokdedup: repeated 2KB dump x5 in transcript, tokens~ 3,136 -> 804 (74%). tokpin: stable prompt prefix 0 -> 8,262 chars (cacheable).
-- MCP tool definitions: trimmed ~2,124 tokens (11 tools) -> ~1,957
-  (13 tools, incl. tokloop+tokweb) (resent every call, so this compounds).
+- MCP tool definitions (28 tools): tools/list 15,228 -> 9,283 chars,
+  tokcount est ~4,478 -> ~2,941 tokens (-34%; resent every call).
 
 Two more patterns worth adopting (usage, not tools): write
 throwaway tooling (log scrapers, manifest builders, one-off

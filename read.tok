@@ -1,0 +1,981 @@
+// tokread — re-read guard, written in Tok.
+// Agents re-read the same file turn after turn and pay full
+// price every time. tokread remembers what it last showed for
+// a path: first read prints the file, an unchanged re-read
+// prints a ~20-token stub, a changed re-read prints only the
+// changed hunks (unified-style, 3 context lines). --force
+// always prints the full file. See tokread.md.
+// Usage: tokread FILE [--state DIR] [--force] [--no-header]
+//        tokread --selftest | --version | --help
+// State: DIR (default .tokread-state in the cwd) holds one
+// file per path, named by the FNV-1a-64 of the normalised
+// path, containing the read count and the exact bytes last
+// shown. A stub/diff is emitted only after the stored path,
+// length and content hash all verify — any doubt (missing,
+// corrupt, colliding or unwritable state) falls back to a
+// full read, never to a false "unchanged".
+// Exit: 0 ok, 1 cannot read FILE, 2 usage.
+extern fn mkdir(path:i64, mode:i32) -> i32 !io
+extern fn rename(oldp:i64, newp:i64) -> i32 !io
+extern fn unlink(path:i64) -> i32 !io
+extern fn getpid() -> i32 !io
+extern fn stat(path:i64, buf:i64) -> i32 !io
+extern fn access(path:i64, mode:i64) -> i32 !io
+
+g_out := alloc(u8, 16)
+g_out_len := 0
+g_overflow := false
+g_header := true
+g_force := false
+g_state_dir := ".tokread-state"
+g_prev_reads := 0
+g_prev_content := ""
+g_add := 0
+g_del := 0
+g_hunks := 0
+g_coarse := false
+g_full_fallback := false
+g_dp_limit := 4000000
+// diff line tables (offsets/lengths into old/new data)
+g_old_data := ""
+g_new_data := ""
+g_old_n := 0
+g_new_n := 0
+g_old_off := alloc(i64, 1)
+g_old_len := alloc(i64, 1)
+g_old_hash := alloc(i64, 1)
+g_new_off := alloc(i64, 1)
+g_new_len := alloc(i64, 1)
+g_new_hash := alloc(i64, 1)
+g_old_ends_nl := true
+g_new_ends_nl := true
+// diff ops: kind 0=context 1=delete 2=add; old/new cursor at op
+g_op_kind := alloc(i64, 1)
+g_op_old := alloc(i64, 1)
+g_op_new := alloc(i64, 1)
+g_nops := 0
+
+fn eq(a:[]u8, b:[]u8) -> bool {
+  if len(a) != len(b) { ret false }
+  for i in 0..len(a) { if a[i] != b[i] { ret false } }
+  ret true
+}
+fn starts(s:[]u8, p:[]u8) -> bool {
+  if len(s) < len(p) { ret false }
+  for i in 0..len(p) { if s[i] != p[i] { ret false } }
+  ret true
+}
+fn is_alnum(c:u8) -> bool {
+  ret (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+      (c >= '0' && c <= '9') || c == '_'
+}
+// lexical token estimate, same family as tokdedup/tokpack:
+// alnum runs count 1, each punctuation byte counts 1, space free
+fn token_est(s:[]u8) -> i64 {
+  n := 0
+  i := 0
+  for i < len(s) {
+    c := s[i]
+    if is_alnum(c) {
+      n += 1
+      for i < len(s) && is_alnum(s[i]) { i += 1 }
+    } else if c == 32 || c == 9 || c == 10 || c == 13 {
+      i += 1
+    } else {
+      n += 1
+      i += 1
+    }
+  }
+  ret n
+}
+fn fnv32(s:[]u8) -> i64 {
+  h := 2166136261
+  for c in s {
+    h = ((h ^ i64(c)) * 16777619) & 4294967295
+  }
+  ret h
+}
+// FNV-1a 64 as 16 hex digits: the state filename for a path key.
+// Collisions are harmless (stored path is verified on load);
+// they only cost a full re-read.
+fn fnv64_hex(s:[]u8) -> []u8 {
+  h := 0 - 3750763034362895579
+  for c in s {
+    h = (h ^ i64(c)) * 1099511628211
+  }
+  buf := alloc(u8, 16)
+  digits := "0123456789abcdef"
+  for i in 0..16 {
+    buf[i] = digits[(h >> (60 - 4 * i)) & 15]
+  }
+  ret buf
+}
+fn has_nul(s:[]u8) -> bool {
+  for c in s { if c == 0 { ret true } }
+  ret false
+}
+fn count_lines(s:[]u8) -> i64 {
+  if len(s) == 0 { ret 0 }
+  n := 0
+  for c in s { if c == 10 { n += 1 } }
+  if s[len(s) - 1] != 10 { n += 1 }
+  ret n
+}
+// Lexical path normalisation for the state key: "./a", "a//b"
+// and "a/./b" are the same key. ".." and symlinks are NOT
+// resolved, and relative vs absolute paths differ — those
+// cases get separate entries and an extra full read, which is
+// the safe direction (never a false stub).
+fn normalize_path(p:[]u8) -> []u8 {
+  buf := alloc(u8, len(p) + 2)
+  n := 0
+  if len(p) > 0 && p[0] == '/' { buf[n] = '/'; n += 1 }
+  i := 0
+  for i < len(p) {
+    j := i
+    for j < len(p) && p[j] != '/' { j += 1 }
+    comp := sub(p, i, j)
+    if len(comp) > 0 && !eq(comp, ".") {
+      if n > 0 && buf[n - 1] != '/' { buf[n] = '/'; n += 1 }
+      for k in 0..len(comp) { buf[n] = comp[k]; n += 1 }
+    }
+    i = j + 1
+  }
+  if n == 0 { ret p }
+  ret sub(buf, 0, n)
+}
+fn join2(a:[]u8, b:[]u8) -> []u8 {
+  buf := alloc(u8, len(a) + len(b) + 2)
+  n := 0
+  for i in 0..len(a) { buf[n] = a[i]; n += 1 }
+  if n > 0 && buf[n - 1] != '/' { buf[n] = '/'; n += 1 }
+  for i in 0..len(b) { buf[n] = b[i]; n += 1 }
+  ret sub(buf, 0, n)
+}
+fn cstr(s:[]u8) -> []u8 {
+  buf := alloc(u8, len(s) + 1)
+  for i in 0..len(s) { buf[i] = s[i] }
+  buf[len(s)] = 0
+  ret buf
+}
+// ---- output builder (g_out) ----
+fn out_c(c:u8) {
+  if g_out_len < len(g_out) {
+    g_out[g_out_len] = c
+    g_out_len += 1
+  } else {
+    g_overflow = true
+  }
+}
+fn out_s(s:[]u8) { for c in s { out_c(c) } }
+fn out_i64(n:i64) {
+  v := n
+  if v < 0 { out_c('-'); v = 0 - v }
+  if v == 0 { out_c('0'); ret; }
+  buf := alloc(u8, 32)
+  k := 0
+  for v > 0 {
+    buf[k] = u8(48 + v % 10)
+    k += 1
+    v = v / 10
+  }
+  for k > 0 { k -= 1; out_c(buf[k]) }
+}
+fn out_hex8(h:i64) {
+  digits := "0123456789abcdef"
+  for i in 0..8 {
+    out_c(digits[(h >> (28 - 4 * i)) & 15])
+  }
+}
+// display path in headers: control bytes would break the
+// one-line header, show them as '?' (state key stays exact)
+fn out_path(p:[]u8) {
+  for c in p {
+    if c < 32 || c == 127 { out_c('?') } else { out_c(c) }
+  }
+}
+// Header/stub lines. Modes: 0 first, 1 unchanged stub,
+// 2 changed, 3 forced, 4 binary pass-through. Appends to g_out.
+// Params staged in globals: slices cost 2 registers each and
+// the x86_64 subset allows 6 (same idiom as loop.tok).
+g_hdr_mode := 0
+g_hdr_path := ""
+g_hdr_prev := 0
+g_hdr_reads := 0
+g_hdr_data := ""
+fn build_header() {
+  mode := g_hdr_mode
+  path := g_hdr_path
+  prev_reads := g_hdr_prev
+  reads := g_hdr_reads
+  data := g_hdr_data
+  if mode == 1 {
+    out_s("# tok-read unchanged since read #")
+    out_i64(prev_reads)
+    out_c(32)
+    out_path(path)
+    out_s(" fnv1a=")
+    out_hex8(fnv32(data))
+    out_s(" chars=")
+    out_i64(len(data))
+    out_c(10)
+    ret;
+  }
+  if mode == 0 {
+    out_s("# tok-read read #")
+    out_i64(reads)
+  } else if mode == 3 {
+    out_s("# tok-read forced full read #")
+    out_i64(reads)
+  } else if mode == 4 {
+    out_s("# tok-read binary pass-through read #")
+    out_i64(reads)
+  } else {
+    out_s("# tok-read changed since read #")
+    out_i64(prev_reads)
+    out_s(" (now read #")
+    out_i64(reads)
+    out_c(')')
+  }
+  out_c(32)
+  out_path(path)
+  out_s(" fnv1a=")
+  out_hex8(fnv32(data))
+  out_s(" chars=")
+  out_i64(len(data))
+  if mode != 4 {
+    out_s(" lines=")
+    out_i64(count_lines(data))
+    out_s(" tokens~=")
+    out_i64(token_est(data))
+  }
+  if mode == 2 {
+    out_s(" +")
+    out_i64(g_add)
+    out_s(" -")
+    out_i64(g_del)
+    out_s(" lines")
+    if g_coarse { out_s(" diff=coarse") }
+    if g_full_fallback {
+      out_s(" (diff larger than file; full content)")
+    }
+  }
+  out_c(10)
+}
+// ---- state file encode/decode (in-memory; fs in main) ----
+// Format: "tokread-state-v1 reads=N fnv1a=xxxxxxxx chars=N
+// pathlen=N\n" + path key bytes + "\n" + previous content
+// verbatim (any bytes, including NUL and newlines).
+fn append_bytes(buf:[]u8, n:i64, a:[]u8) -> i64 {
+  for i in 0..len(a) { buf[n] = a[i]; n += 1 }
+  ret n
+}
+fn append_num(buf:[]u8, n:i64, v:i64) -> i64 {
+  if v < 0 { buf[n] = '-'; n += 1; v = 0 - v }
+  if v == 0 { buf[n] = '0'; ret n + 1 }
+  tmp := alloc(u8, 32)
+  k := 0
+  for v > 0 { tmp[k] = u8(48 + v % 10); k += 1; v = v / 10 }
+  for k > 0 { k -= 1; buf[n] = tmp[k]; n += 1 }
+  ret n
+}
+fn append_hex8(buf:[]u8, n:i64, h:i64) -> i64 {
+  digits := "0123456789abcdef"
+  for i in 0..8 {
+    buf[n] = digits[(h >> (28 - 4 * i)) & 15]
+    n += 1
+  }
+  ret n
+}
+fn build_state(key:[]u8, reads:i64, data:[]u8) -> []u8 {
+  buf := alloc(u8, 160 + len(key) + len(data))
+  n := append_bytes(buf, 0, "tokread-state-v1 reads=")
+  n = append_num(buf, n, reads)
+  n = append_bytes(buf, n, " fnv1a=")
+  n = append_hex8(buf, n, fnv32(data))
+  n = append_bytes(buf, n, " chars=")
+  n = append_num(buf, n, len(data))
+  n = append_bytes(buf, n, " pathlen=")
+  n = append_num(buf, n, len(key))
+  buf[n] = 10; n += 1
+  n = append_bytes(buf, n, key)
+  buf[n] = 10; n += 1
+  n = append_bytes(buf, n, data)
+  ret sub(buf, 0, n)
+}
+g_ppos := 0
+g_pok := true
+fn expect_lit(data:[]u8, lit:[]u8) {
+  if !g_pok { ret; }
+  if g_ppos + len(lit) > len(data) ||
+     !eq(sub(data, g_ppos, g_ppos + len(lit)), lit) {
+    g_pok = false
+    ret;
+  }
+  g_ppos += len(lit)
+}
+fn parse_num_field(data:[]u8) -> i64 {
+  if !g_pok { ret 0 }
+  start := g_ppos
+  v := 0
+  for g_ppos < len(data) && data[g_ppos] >= '0' &&
+      data[g_ppos] <= '9' {
+    v = v * 10 + i64(data[g_ppos] - '0')
+    if v > 1000000000000 { g_pok = false; ret 0 }
+    g_ppos += 1
+  }
+  if g_ppos == start { g_pok = false; ret 0 }
+  ret v
+}
+fn parse_hex8_field(data:[]u8) -> i64 {
+  if !g_pok { ret 0 }
+  if g_ppos + 8 > len(data) { g_pok = false; ret 0 }
+  v := 0
+  for i in 0..8 {
+    c := data[g_ppos + i]
+    d := 0 - 1
+    if c >= '0' && c <= '9' { d = i64(c - '0') }
+    if c >= 'a' && c <= 'f' { d = i64(c - 'a') + 10 }
+    if d < 0 { g_pok = false; ret 0 }
+    v = v * 16 + d
+  }
+  g_ppos += 8
+  ret v
+}
+// True only if the state record is well-formed, belongs to
+// key, and its content matches its recorded length + hash.
+// Sets g_prev_reads / g_prev_content. Any doubt: false.
+fn parse_state(data:[]u8, key:[]u8) -> bool {
+  g_ppos = 0
+  g_pok = true
+  expect_lit(data, "tokread-state-v1 reads=")
+  reads := parse_num_field(data)
+  expect_lit(data, " fnv1a=")
+  hash := parse_hex8_field(data)
+  expect_lit(data, " chars=")
+  chars := parse_num_field(data)
+  expect_lit(data, " pathlen=")
+  pathlen := parse_num_field(data)
+  expect_lit(data, "\n")
+  if !g_pok { ret false }
+  if reads < 1 || pathlen != len(key) { ret false }
+  if g_ppos + pathlen + 1 + chars != len(data) { ret false }
+  if !eq(sub(data, g_ppos, g_ppos + pathlen), key) { ret false }
+  if data[g_ppos + pathlen] != 10 { ret false }
+  content := sub(data, g_ppos + pathlen + 1, len(data))
+  if fnv32(content) != hash { ret false }
+  g_prev_reads = reads
+  g_prev_content = content
+  ret true
+}
+// ---- line diff ----
+// Common prefix/suffix lines are trimmed, then the changed
+// middle is diffed with an LCS dynamic program. If the middle
+// is too large for the DP table (e.g. small edits scattered
+// across a big file), fall back to a resync-window heuristic
+// diff, flagged diff=coarse: any context/delete/add sequence
+// covering both sides in order is a valid transform, so the
+// fallback may be non-minimal but never wrong.
+fn split_lines(data:[]u8, side:i64) {
+  n := count_lines(data)
+  off := alloc(i64, n + 1)
+  ln := alloc(i64, n + 1)
+  idx := 0
+  start := 0
+  for i in 0..len(data) {
+    if data[i] == 10 {
+      off[idx] = start
+      ln[idx] = i - start
+      idx += 1
+      start = i + 1
+    }
+  }
+  if start < len(data) {
+    off[idx] = start
+    ln[idx] = len(data) - start
+    idx += 1
+  }
+  hash := alloc(i64, n + 1)
+  for k in 0..idx {
+    hash[k] = fnv32(sub(data, off[k], off[k] + ln[k]))
+  }
+  if side == 0 {
+    g_old_n = idx; g_old_off = off; g_old_len = ln; g_old_hash = hash
+    g_old_ends_nl = len(data) == 0 || data[len(data) - 1] == 10
+  } else {
+    g_new_n = idx; g_new_off = off; g_new_len = ln; g_new_hash = hash
+    g_new_ends_nl = len(data) == 0 || data[len(data) - 1] == 10
+  }
+}
+fn line_eq(oi:i64, ni:i64) -> bool {
+  if g_old_hash[oi] != g_new_hash[ni] { ret false }
+  ret eq(sub(g_old_data, g_old_off[oi], g_old_off[oi] + g_old_len[oi]),
+         sub(g_new_data, g_new_off[ni], g_new_off[ni] + g_new_len[ni]))
+}
+// Heuristic sync diff for middles too large for the DP table:
+// walk both sides, and on a mismatch look up to 64 lines ahead
+// for a resync point (insertions or deletions), else emit a
+// delete+add pair. Scattered small edits stay small hunks.
+fn build_ops_coarse(p:i64, s:i64) {
+  g_coarse = true
+  i := p
+  j := p
+  old_end := g_old_n - s
+  new_end := g_new_n - s
+  for i < old_end || j < new_end {
+    if i < old_end && j < new_end && line_eq(i, j) {
+      add_op(0, i, j); i += 1; j += 1
+    } else if i + 1 < old_end && j + 1 < new_end &&
+              line_eq(i + 1, j + 1) {
+      add_op(1, i, j); add_op(2, i + 1, j); i += 1; j += 1
+    } else {
+      ins := 0
+      del := 0
+      if i < old_end {
+        for d in 1..65 {
+          if j + d < new_end && line_eq(i, j + d) { ins = d; break }
+        }
+      }
+      if j < new_end {
+        for d in 1..65 {
+          if i + d < old_end && line_eq(i + d, j) { del = d; break }
+        }
+      }
+      if ins > 0 && (del == 0 || ins <= del) {
+        for d in 0..ins { add_op(2, i, j + d) }
+        j += ins
+      } else if del > 0 {
+        for d in 0..del { add_op(1, i + d, j) }
+        i += del
+      } else if i < old_end && j < new_end {
+        add_op(1, i, j); add_op(2, i + 1, j); i += 1; j += 1
+      } else if i < old_end {
+        add_op(1, i, j); i += 1
+      } else {
+        add_op(2, i, j); j += 1
+      }
+    }
+  }
+}
+fn add_op(kind:i64, oi:i64, ni:i64) {
+  g_op_kind[g_nops] = kind
+  g_op_old[g_nops] = oi
+  g_op_new[g_nops] = ni
+  g_nops += 1
+  if kind == 1 { g_del += 1 }
+  if kind == 2 { g_add += 1 }
+}
+fn build_ops() {
+  g_nops = 0
+  g_add = 0
+  g_del = 0
+  g_coarse = false
+  g_op_kind = alloc(i64, g_old_n + g_new_n + 2)
+  g_op_old = alloc(i64, g_old_n + g_new_n + 2)
+  g_op_new = alloc(i64, g_old_n + g_new_n + 2)
+  p := 0
+  for p < g_old_n && p < g_new_n && line_eq(p, p) { p += 1 }
+  s := 0
+  for s < g_old_n - p && s < g_new_n - p &&
+      line_eq(g_old_n - 1 - s, g_new_n - 1 - s) { s += 1 }
+  for i in 0..p { add_op(0, i, i) }
+  m := g_old_n - s - p
+  n := g_new_n - s - p
+  if m > 0 && n > 0 && m * n <= g_dp_limit {
+    w := n + 1
+    dp := alloc(i64, (m + 1) * w)
+    for ii in 0..m {
+      i := m - 1 - ii
+      for jj in 0..n {
+        j := n - 1 - jj
+        if line_eq(p + i, p + j) {
+          dp[i * w + j] = dp[(i + 1) * w + j + 1] + 1
+        } else if dp[(i + 1) * w + j] >= dp[i * w + j + 1] {
+          dp[i * w + j] = dp[(i + 1) * w + j]
+        } else {
+          dp[i * w + j] = dp[i * w + j + 1]
+        }
+      }
+    }
+    i := 0
+    j := 0
+    for i < m || j < n {
+      if i < m && j < n && line_eq(p + i, p + j) {
+        add_op(0, p + i, p + j); i += 1; j += 1
+      } else if j < n && (i >= m || dp[i * w + j + 1] > dp[(i + 1) * w + j]) {
+        add_op(2, p + i, p + j); j += 1
+      } else {
+        add_op(1, p + i, p + j); i += 1
+      }
+    }
+  } else if m > 0 && n > 0 {
+    build_ops_coarse(p, s)
+  } else {
+    for i in 0..m { add_op(1, p + i, p) }
+    for j in 0..n { add_op(2, p + m, p + j) }
+  }
+  for k in 0..s {
+    add_op(0, g_old_n - s + k, g_new_n - s + k)
+  }
+}
+fn out_elided(n:i64) {
+  out_s("... (")
+  out_i64(n)
+  if n == 1 {
+    out_s(" unchanged line elided) ...\n")
+  } else {
+    out_s(" unchanged lines elided) ...\n")
+  }
+}
+fn out_op_line(k:i64) {
+  kind := g_op_kind[k]
+  oi := g_op_old[k]
+  ni := g_op_new[k]
+  if kind == 0 { out_c(32) }
+  else if kind == 1 { out_c('-') }
+  else { out_c('+') }
+  if kind == 2 {
+    out_s(sub(g_new_data, g_new_off[ni], g_new_off[ni] + g_new_len[ni]))
+  } else {
+    out_s(sub(g_old_data, g_old_off[oi], g_old_off[oi] + g_old_len[oi]))
+  }
+  out_c(10)
+  no_nl := false
+  if kind != 2 && oi == g_old_n - 1 && !g_old_ends_nl { no_nl = true }
+  if kind != 1 && ni == g_new_n - 1 && !g_new_ends_nl { no_nl = true }
+  if no_nl { out_s("\\ No newline at end of file\n") }
+}
+// Build the hunk body into g_out; sets g_add/g_del/g_hunks.
+fn emit_diff(old:[]u8, new:[]u8) {
+  g_old_data = old
+  g_new_data = new
+  split_lines(old, 0)
+  split_lines(new, 1)
+  build_ops()
+  g_out = alloc(u8, len(old) + len(new) +
+                     (g_old_n + g_new_n) * 48 + 4096)
+  g_out_len = 0
+  g_overflow = false
+  g_hunks = 0
+  if g_add + g_del == 0 { ret; }
+  i := 0
+  prev_end := 0
+  for i < g_nops {
+    if g_op_kind[i] == 0 { i += 1; continue }
+    start := i - 3
+    if start < prev_end { start = prev_end }
+    last := i
+    j := i + 1
+    for j < g_nops {
+      if g_op_kind[j] != 0 {
+        if j - last - 1 <= 6 { last = j } else { break }
+      }
+      j += 1
+    }
+    end := last + 4
+    if end > g_nops { end = g_nops }
+    if start > prev_end { out_elided(start - prev_end) }
+    old_pos := g_op_old[start]
+    new_pos := g_op_new[start]
+    old_cnt := 0
+    new_cnt := 0
+    for k in start..end {
+      if g_op_kind[k] != 2 { old_cnt += 1 }
+      if g_op_kind[k] != 1 { new_cnt += 1 }
+    }
+    old_disp := old_pos
+    if old_cnt > 0 { old_disp = old_pos + 1 }
+    new_disp := new_pos
+    if new_cnt > 0 { new_disp = new_pos + 1 }
+    out_s("@@ -")
+    out_i64(old_disp)
+    out_c(',')
+    out_i64(old_cnt)
+    out_s(" +")
+    out_i64(new_disp)
+    out_c(',')
+    out_i64(new_cnt)
+    out_s(" @@\n")
+    for k in start..end { out_op_line(k) }
+    g_hunks += 1
+    prev_end = end
+    i = end
+  }
+  if prev_end < g_nops { out_elided(g_nops - prev_end) }
+}
+// ---- filesystem state ----
+fn mkdir_parents(dir:[]u8) !io {
+  buf := cstr(dir)
+  for i in 1..len(dir) {
+    if buf[i] == '/' {
+      buf[i] = 0
+      mkdir(addr(buf), 511)
+      buf[i] = '/'
+    }
+  }
+  mkdir(addr(buf), 511)
+}
+fn state_file(key:[]u8) -> []u8 {
+  buf := alloc(u8, 32)
+  n := append_bytes(buf, 0, fnv64_hex(key))
+  n = append_bytes(buf, n, ".state")
+  ret join2(g_state_dir, sub(buf, 0, n))
+}
+// Write via temp + rename so a crash or concurrent reader
+// never sees a torn record; fall back to a direct write.
+// False means state was not saved (caller warns; the output
+// already decided stays correct).
+fn save_state(key:[]u8, reads:i64, data:[]u8) -> bool !io {
+  mkdir_parents(g_state_dir)
+  record := build_state(key, reads, data)
+  target := state_file(key)
+  tmpbuf := alloc(u8, len(target) + 32)
+  tn := append_bytes(tmpbuf, 0, target)
+  tn = append_bytes(tmpbuf, tn, ".tmp")
+  tn = append_num(tmpbuf, tn, i64(getpid()))
+  tmp := sub(tmpbuf, 0, tn)
+  if writefile(tmp, record) {
+    a := cstr(tmp)
+    b := cstr(target)
+    if rename(addr(a), addr(b)) == 0 { ret true }
+    unlink(addr(a))
+  }
+  ret writefile(target, record)
+}
+// tryreadfile counts an empty file as failure (SPEC), so an
+// empty regular file needs this stat check to tell it apart
+// from missing/unreadable. glibc x86-64 struct stat: st_mode
+// at 24, st_size at 48 (same offsets as patch.tok).
+fn is_empty_file(path:[]u8) -> bool !io {
+  if len(path) >= 4000 { ret false }
+  cs := cstr(path)
+  if access(addr(cs), 4) != 0 { ret false }
+  st := alloc(u8, 256)
+  if stat(addr(cs), addr(st)) != 0 { ret false }
+  mode := 0
+  mult := 1
+  for i in 0..4 { mode += i64(st[24 + i]) * mult; mult *= 256 }
+  size := 0
+  mult = 1
+  for i in 0..8 { size += i64(st[48 + i]) * mult; mult *= 256 }
+  ret (mode % 65536) / 4096 == 8 && size == 0
+}
+fn count_occ(s:[]u8, needle:[]u8) -> i64 {
+  if len(needle) == 0 || len(needle) > len(s) { ret 0 }
+  n := 0
+  for i in 0..len(s) - len(needle) + 1 {
+    if eq(sub(s, i, i + len(needle)), needle) { n += 1 }
+  }
+  ret n
+}
+fn selftest() -> i64 !io {
+  fails := 0
+  // hashes (known FNV-1a values)
+  if fnv32("") != 2166136261 { fails += 1; eprint("FAIL fnv32 empty\n") }
+  if fnv32("a") != 3826002220 { fails += 1; eprint("FAIL fnv32 a\n") }
+  if !eq(fnv64_hex(""), "cbf29ce484222325") {
+    fails += 1; eprint("FAIL fnv64 empty\n")
+  }
+  if !eq(fnv64_hex("a"), "af63dc4c8601ec8c") {
+    fails += 1; eprint("FAIL fnv64 a\n")
+  }
+  if eq(fnv64_hex("a.txt"), fnv64_hex("b.txt")) {
+    fails += 1; eprint("FAIL fnv64 distinct\n")
+  }
+  // path normalisation
+  if !eq(normalize_path("./a/b.txt"), "a/b.txt") { fails += 1 }
+  if !eq(normalize_path("a//./b.txt"), "a/b.txt") { fails += 1 }
+  if !eq(normalize_path("/a/./b"), "/a/b") { fails += 1 }
+  if !eq(normalize_path("a/../b"), "a/../b") { fails += 1 }
+  if !eq(normalize_path("a/b/"), "a/b") { fails += 1 }
+  // binary detection + token estimate + line count
+  bin := alloc(u8, 4)
+  bin[0] = 'a'; bin[1] = 0; bin[2] = 'b'; bin[3] = 10
+  if !has_nul(bin) { fails += 1 }
+  if has_nul("plain text\n") { fails += 1 }
+  if token_est("x=1;") != 4 { fails += 1 }
+  if count_lines("") != 0 || count_lines("a\n") != 1 ||
+     count_lines("a\nb") != 2 { fails += 1 }
+  // stub format (~20 tokens, no content)
+  g_out = alloc(u8, 2048); g_out_len = 0; g_overflow = false
+  g_hdr_mode = 1; g_hdr_path = "src/main.rs"; g_hdr_prev = 2
+  g_hdr_reads = 3; g_hdr_data = "hello\n"
+  build_header()
+  stub := sub(g_out, 0, g_out_len)
+  if !starts(stub, "# tok-read unchanged since read #2 src/main.rs fnv1a=") {
+    fails += 1; eprint("FAIL stub\n")
+  }
+  if count_occ(stub, "chars=6") != 1 { fails += 1 }
+  if count_occ(stub, "hello") != 0 { fails += 1 }
+  if token_est(stub) > 24 { fails += 1; eprint("FAIL stub size\n") }
+  // state encode/decode round-trip, incl. binary content
+  record := build_state("a/b.txt", 3, bin)
+  if !parse_state(record, "a/b.txt") {
+    fails += 1; eprint("FAIL state roundtrip\n")
+  } else {
+    if g_prev_reads != 3 { fails += 1 }
+    if !eq(g_prev_content, bin) { fails += 1 }
+  }
+  if parse_state(record, "a/other.txt") {
+    fails += 1; eprint("FAIL state wrong path\n")
+  }
+  if parse_state(sub(record, 0, len(record) - 1), "a/b.txt") {
+    fails += 1; eprint("FAIL state truncated\n")
+  }
+  corrupt := alloc(u8, len(record))
+  for i in 0..len(record) { corrupt[i] = record[i] }
+  corrupt[len(record) - 1] = 'Z'
+  if parse_state(corrupt, "a/b.txt") {
+    fails += 1; eprint("FAIL state corrupt\n")
+  }
+  if parse_state("not a state file", "a/b.txt") { fails += 1 }
+  // diff: identical -> no hunks, empty body
+  emit_diff("one\ntwo\nthree\n", "one\ntwo\nthree\n")
+  if g_add != 0 || g_del != 0 || g_hunks != 0 || g_out_len != 0 {
+    fails += 1; eprint("FAIL diff identical\n")
+  }
+  // diff: one line changed in the middle, context + elision
+  emit_diff("l01\nl02\nl03\nl04\nl05\nl06\nl07\nl08\nl09\nl10\n",
+            "l01\nl02\nl03\nl04\nL05\nl06\nl07\nl08\nl09\nl10\n")
+  body := sub(g_out, 0, g_out_len)
+  if g_add != 1 || g_del != 1 || g_hunks != 1 { fails += 1 }
+  if count_occ(body, "@@ -2,7 +2,7 @@") != 1 {
+    fails += 1; eprint("FAIL diff hunk header\n")
+  }
+  if count_occ(body, "-l05\n+L05\n") != 1 { fails += 1 }
+  if count_occ(body, " l04\n") != 1 || count_occ(body, " l08\n") != 1 {
+    fails += 1
+  }
+  if count_occ(body, "l01") != 0 || count_occ(body, "l10") != 0 {
+    fails += 1; eprint("FAIL diff elision\n")
+  }
+  if count_occ(body, "elided") != 2 { fails += 1 }
+  if g_overflow { fails += 1 }
+  // diff: insertion at start, deletion at end
+  emit_diff("a\nb\nc\n", "new\na\nb\nc\n")
+  body = sub(g_out, 0, g_out_len)
+  if g_add != 1 || g_del != 0 { fails += 1 }
+  if count_occ(body, "@@ -1,3 +1,4 @@") != 1 { fails += 1 }
+  if count_occ(body, "+new\n a\n") != 1 { fails += 1 }
+  emit_diff("a\nb\nc\n", "a\nb\n")
+  body = sub(g_out, 0, g_out_len)
+  if g_add != 0 || g_del != 1 { fails += 1 }
+  if count_occ(body, "-c\n") != 1 { fails += 1 }
+  // diff: empty <-> non-empty
+  emit_diff("", "x\ny\n")
+  body = sub(g_out, 0, g_out_len)
+  if g_add != 2 || g_del != 0 { fails += 1 }
+  if count_occ(body, "@@ -0,0 +1,2 @@") != 1 {
+    fails += 1; eprint("FAIL diff empty-old header\n")
+  }
+  emit_diff("x\ny\n", "")
+  body = sub(g_out, 0, g_out_len)
+  if g_add != 0 || g_del != 2 { fails += 1 }
+  if count_occ(body, "@@ -1,2 +0,0 @@") != 1 { fails += 1 }
+  // diff: two far-apart changes -> two hunks; close -> one
+  emit_diff("a1\na2\na3\na4\na5\na6\na7\na8\na9\nb0\nb1\nb2\n",
+            "A1\na2\na3\na4\na5\na6\na7\na8\na9\nb0\nb1\nB2\n")
+  body = sub(g_out, 0, g_out_len)
+  if g_hunks != 2 || g_add != 2 || g_del != 2 {
+    fails += 1; eprint("FAIL diff two hunks\n")
+  }
+  if count_occ(body, "a5") != 0 { fails += 1 }
+  emit_diff("a1\na2\na3\na4\na5\n", "A1\na2\na3\na4\nA5\n")
+  if g_hunks != 1 { fails += 1; eprint("FAIL diff merged hunk\n") }
+  // diff: moved/kept middle lines are context, not -/+ pairs
+  emit_diff("head\nkeep1\nkeep2\ntail\n",
+            "head\nnew1\nkeep1\nkeep2\nnew2\ntail\n")
+  body = sub(g_out, 0, g_out_len)
+  if g_add != 2 || g_del != 0 { fails += 1 }
+  if count_occ(body, " keep1\n") != 1 { fails += 1 }
+  // diff: only the trailing newline changed -> no line ops
+  emit_diff("a\nb\n", "a\nb")
+  if g_add != 0 || g_del != 0 || g_hunks != 0 { fails += 1 }
+  // diff: last line without newline is marked
+  emit_diff("a\nb\n", "a\nB")
+  body = sub(g_out, 0, g_out_len)
+  if count_occ(body, "+B\n\\ No newline at end of file\n") != 1 {
+    fails += 1; eprint("FAIL diff no-newline marker\n")
+  }
+  // diff: coarse fallback still shows every changed line
+  g_dp_limit = 0
+  emit_diff("a\nkeep\nb\n", "A\nkeep\nB\n")
+  body = sub(g_out, 0, g_out_len)
+  g_dp_limit = 4000000
+  if !g_coarse { fails += 1; eprint("FAIL diff coarse flag\n") }
+  if count_occ(body, "-a\n") != 1 || count_occ(body, "+B\n") != 1 {
+    fails += 1
+  }
+  g_dp_limit = 0
+  emit_diff("a1\na2\na3\na4\na5\na6\na7\na8\na9\nb0\nb1\nb2\n",
+            "A1\na2\na3\na4\na5\na6\na7\na8\na9\nb0\nb1\nB2\n")
+  body = sub(g_out, 0, g_out_len)
+  g_dp_limit = 4000000
+  if g_hunks != 2 || g_add != 2 || g_del != 2 {
+    fails += 1; eprint("FAIL diff coarse scattered\n")
+  }
+  if count_occ(body, "a5") != 0 { fails += 1 }
+  if fails == 0 {
+    print("selftest: all passed\n")
+    ret 0
+  }
+  eprint("selftest: failures\n")
+  ret 1
+}
+fn usage() -> i64 !io {
+  eprint("usage: tokread FILE [--state DIR] [--force] [--no-header]\n")
+  eprint("       tokread --selftest | --version | --help\n")
+  ret 2
+}
+fn help() -> i64 !io {
+  print("tokread — re-read guard: full file first, ~20-token stub\n")
+  print("while unchanged, changed hunks only after an edit.\n")
+  print("usage: tokread FILE [--state DIR] [--force] [--no-header]\n")
+  print("       tokread --selftest | --version | --help\n")
+  print("  --state DIR  state directory (default .tokread-state)\n")
+  print("  --force      print the full file even if unchanged\n")
+  print("  --no-header  omit the '# tok-read ...' header line\n")
+  print("               (the unchanged stub is still printed)\n")
+  ret 0
+}
+fn main() -> i64 !io {
+  path := ""
+  have_file := false
+  only_file := false
+  i := 1
+  for i < nargs() {
+    a := arg(i)
+    if only_file {
+      if have_file { ret usage() }
+      path = a
+      have_file = true
+    }
+    else if eq(a, "--") { only_file = true }
+    else if eq(a, "--version") { print("tokread 0.4.0\n"); ret 0 }
+    else if eq(a, "--selftest") { ret selftest() }
+    else if eq(a, "--help") || eq(a, "-h") { ret help() }
+    else if eq(a, "--no-header") { g_header = false }
+    else if eq(a, "--force") { g_force = true }
+    else if eq(a, "--state") {
+      i += 1
+      if i >= nargs() || len(arg(i)) == 0 { ret usage() }
+      g_state_dir = arg(i)
+    }
+    else if starts(a, "--state=") {
+      if len(a) <= 8 { ret usage() }
+      g_state_dir = sub(a, 8, len(a))
+    }
+    else if eq(a, "-") {
+      eprint("tokread: stdin is not supported (state is keyed by path)\n")
+      ret usage()
+    }
+    else if len(a) > 1 && a[0] == '-' { ret usage() }
+    else {
+      if have_file { ret usage() }
+      path = a
+      have_file = true
+    }
+    i += 1
+  }
+  if !have_file { ret usage() }
+  data := ""
+  r := tryreadfile(path)
+  match r {
+    Ok(text) => { data = text }
+    Err(code) => {
+      if is_empty_file(path) {
+        data = ""
+      } else {
+        eprint("tokread: cannot read ")
+        eprint(path)
+        eprint("\n")
+        ret 1
+      }
+    }
+  }
+  key := normalize_path(path)
+  have_prev := false
+  prev_reads := 0
+  prev := ""
+  sr := tryreadfile(state_file(key))
+  match sr {
+    Ok(text) => {
+      if parse_state(text, key) {
+        have_prev = true
+        prev_reads = g_prev_reads
+        prev = g_prev_content
+      }
+    }
+    Err(code) => { }
+  }
+  reads := prev_reads + 1
+  binary := has_nul(data) || (have_prev && has_nul(prev))
+  // Decide the output fully before printing anything, so an
+  // error never leaves partial stdout behind.
+  if have_prev && !g_force && !binary && eq(data, prev) {
+    g_out = alloc(u8, len(path) + 256)
+    g_out_len = 0
+    g_overflow = false
+    g_hdr_mode = 1; g_hdr_path = path; g_hdr_prev = prev_reads
+    g_hdr_reads = reads; g_hdr_data = data
+    build_header()
+  } else if have_prev && !g_force && !binary {
+    emit_diff(prev, data)
+    body := sub(g_out, 0, g_out_len)
+    if g_add + g_del == 0 {
+      // Lines identical; only the trailing newline differs.
+      g_out = alloc(u8, len(path) + 512)
+      g_out_len = 0
+      g_overflow = false
+      if g_header {
+        g_hdr_mode = 2; g_hdr_path = path; g_hdr_prev = prev_reads
+        g_hdr_reads = reads; g_hdr_data = data
+        build_header()
+      }
+      out_s("(only the trailing newline changed; all ")
+      out_i64(count_lines(data))
+      out_s(" lines identical)\n")
+    } else if g_overflow || len(body) > len(data) + 64 {
+      g_full_fallback = true
+      g_out = alloc(u8, len(data) + len(path) + 512)
+      g_out_len = 0
+      g_overflow = false
+      if g_header {
+        g_hdr_mode = 2; g_hdr_path = path; g_hdr_prev = prev_reads
+        g_hdr_reads = reads; g_hdr_data = data
+        build_header()
+      }
+      out_s(data)
+    } else {
+      g_out = alloc(u8, len(body) + len(path) + 512)
+      g_out_len = 0
+      g_overflow = false
+      if g_header {
+        g_hdr_mode = 2; g_hdr_path = path; g_hdr_prev = prev_reads
+        g_hdr_reads = reads; g_hdr_data = data
+        build_header()
+      }
+      out_s(body)
+    }
+  } else {
+    mode := 0
+    if binary { mode = 4 }
+    else if g_force { mode = 3 }
+    g_out = alloc(u8, len(data) + len(path) + 512)
+    g_out_len = 0
+    g_overflow = false
+    if g_header {
+      g_hdr_mode = mode; g_hdr_path = path; g_hdr_prev = prev_reads
+      g_hdr_reads = reads; g_hdr_data = data
+      build_header()
+    }
+    out_s(data)
+  }
+  if !save_state(key, reads, data) {
+    eprint("tokread: warning: cannot write state in ")
+    eprint(g_state_dir)
+    eprint("; output is correct, next read may repeat\n")
+  }
+  print(sub(g_out, 0, g_out_len))
+  ret 0
+}

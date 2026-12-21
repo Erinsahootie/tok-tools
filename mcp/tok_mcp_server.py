@@ -19,6 +19,12 @@ for the Tok language itself:
   tokjson       repetitive JSON -> columnar, --expand lossless
   tokpin        volatile prompt lines last (prefix-cache guard)
   tokdedup      duplicate transcript blocks -> tombstones
+  tokread       re-read guard: unchanged stub, changed hunks
+  tokskel       signatures + line ranges, bodies elided
+  tokslice      one symbol's exact lines
+  tokgrep       compact grouped/capped literal grep
+  tokcount      calibrated token estimate + error bar
+  tokstate      budget-capped handoff checkpoint
   tok_compile   Tok source -> RISC-V or x86-64 assembly
   tok_run       compile + run Tok source natively (x86-64)
   tok_reference slice of the Tok-for-AI book, on demand
@@ -120,7 +126,8 @@ def ensure_binaries():
                                        "tokdiag", "tokjanitor", "tokloop", "tokweb",
                                        "tokfmt", "toklint", "tokdeps",
                                        "tokbench", "tokdoc", "toksemdiff",
-                                       "tokjson", "tokpin", "tokdedup")}
+                                       "tokjson", "tokpin", "tokdedup", "tokread", "tokskel",
+                                       "tokslice", "tokgrep", "tokcount", "tokstate")}
     missing = [n for n, p in bins.items() if not (p.is_file() and os.access(p, os.X_OK))]
     if missing and not os.environ.get("TOK_MCP_NO_AUTOBUILD"):
         build = TOOLS_DIR / "build.sh"
@@ -569,6 +576,64 @@ def t_tokdedup(a):
     return tool_result_from_process(run_cmd(cmd, inp=text, timeout=60), "tokdedup")
 
 
+def _one_file(a,key="path"):
+    return str(check_root(req_str(a,key)))
+
+def t_tokread(a):
+    bins=ensure_binaries(); cmd=[str(bins["tokread"])]
+    if a.get("force"): cmd.append("--force")
+    if a.get("state"): cmd+=["--state",str(check_root(a["state"]))]
+    cmd.append(_one_file(a))
+    return tool_result_from_process(run_cmd(cmd),"tokread")
+
+def t_tokskel(a):
+    bins=ensure_binaries()
+    return tool_result_from_process(run_cmd([str(bins["tokskel"])]+_files(a)),"tokskel",ok_codes=(0,1))
+
+def t_tokslice(a):
+    bins=ensure_binaries()
+    sym=req_str(a,"symbol")
+    return tool_result_from_process(run_cmd([str(bins["tokslice"]),_one_file(a)+":"+sym]),"tokslice",ok_codes=(0,1))
+
+def t_tokgrep(a):
+    bins=ensure_binaries(); cmd=[str(bins["tokgrep"])]
+    if a.get("ignore_case"): cmd.append("--ignore-case")
+    for k,flag in (("max_per_file","--max-per-file"),("max_files","--max-files"),("context","--context")):
+        v=a.get(k)
+        if v is not None:
+            if not isinstance(v,int) or isinstance(v,bool) or v<0: raise ToolError(k+" non-negative int")
+            cmd+=[flag,str(v)]
+    cmd.append(req_str(a,"pattern"))
+    paths=a.get("paths") or ["."]
+    if not isinstance(paths,list) or not all(isinstance(x,str) and x for x in paths): raise ToolError("paths array")
+    cmd+=[str(check_root(x)) for x in paths]
+    return tool_result_from_process(run_cmd(cmd,timeout=120),"tokgrep",ok_codes=(0,1))
+
+def t_tokcount(a):
+    bins=ensure_binaries(); cmd=[str(bins["tokcount"])]
+    t=a.get("type","auto")
+    if t not in ("code","json","prose","md","auto"): raise ToolError("type code|json|prose|md|auto")
+    cmd+=["--type",t]
+    if a.get("json"): cmd.append("--json")
+    text,path=_text_or_path(a,"text","tokcount")
+    if path: cmd.append(path)
+    return tool_result_from_process(run_cmd(cmd,inp=text),"tokcount")
+
+def t_tokstate(a):
+    bins=ensure_binaries(); cmd=[str(bins["tokstate"])]
+    action=a.get("action","show")
+    if action not in ("show","init","set","add","next","clear"): raise ToolError("action show|init|set|add|next|clear")
+    cmd.append(action)
+    if a.get("file"): cmd+=["--file",str(check_root(a["file"]))]
+    if action=="show" and a.get("budget") is not None:
+        b=a["budget"]
+        if not isinstance(b,int) or isinstance(b,bool) or b<30: raise ToolError("budget >=30")
+        cmd+=["--budget",str(b)]
+    if action=="set": cmd+=[req_str(a,"key"),req_str(a,"value")]
+    if action=="add": cmd+=[req_str(a,"kind"),req_str(a,"text")]
+    if action=="next": cmd.append(req_str(a,"text"))
+    return tool_result_from_process(run_cmd(cmd),"tokstate",ok_codes=(0,1))
+
 def tokc_path():
     p = LANG_DIR / "tokc.py"
     if not p.is_file():
@@ -711,203 +776,62 @@ def req_source(a):
 
 
 TOOLS = [
-    {
-        "name": "tokpack",
-        "description": ("Pack a repo's highest-value slices under a token budget instead of reading whole files. dir + query keywords + budget (e.g. 4000); returns scored windows with path:start-end provenance. Saved-pack cache on by default (metadata fast path, content-hash fallback; cache=false bypasses, strict_cache=true always content-hashes). delta=true: only files changed since the last delta pack for same dir/query/budget (first is a full pack recording a baseline; unchanged repeat is a tiny no-changes pack)."),
-        "inputSchema": {"type": "object", "properties": {
-            "dir": {"type": "string", "description": "Repository/directory to pack"},
-            "query": {"type": "string",
-                      "description": "Keywords from the task, e.g. 'arena reset exhausted'"},
-            "budget": {"type": "integer", "minimum": 100, "default": 4000,
-                       "description": "Token budget for the pack"},
-            "delta": {"type": "boolean", "default": False,
-                      "description": "Delta pack: changed/new sections + removed/renamed lists only, vs last delta baseline for same dir/query/budget (baseline still recorded when cache=false; strict_cache=true always hashes)"},
-            "cache": {"type": "boolean", "default": True,
-                      "description": "Saved-pack cache (metadata fast path + content-hash fallback); ignored in delta mode except cache_dir locates the baseline"},
-            "strict_cache": {"type": "boolean", "default": False,
-                      "description": "Always content-hash; skip metadata fast path"},
-            "cache_dir": {"type": "string",
-                          "description": "Cache directory override"}},
-            "required": ["dir"]},
-        "handler": t_tokpack,
-    },
-    {
-        "name": "tokindex",
-        "description": ("Symbol index: def/refs/callers/blast (transitive callers)/stats. Use before changing a function instead of grepping. Heuristic parsing \u2014 verify before surgery. isError = symbol not found."),
-        "inputSchema": {"type": "object", "properties": {
-            "dir": {"type": "string", "description": "Repository/directory to index"},
-            "command": {"type": "string",
-                        "enum": ["def", "refs", "callers", "blast", "stats"],
-                        "default": "stats"},
-            "name": {"type": "string", "description": "Symbol name (not needed for stats)"},
-            "depth": {"type": "integer", "minimum": 1, "maximum": 10,
-                      "description": "Blast depth, default 3"}},
-            "required": ["dir"]},
-        "handler": t_tokindex,
-    },
-    {
-        "name": "tokdigest",
-        "description": ("Digest a long log: cluster repeats (paths/numbers/hex/timestamps normalised) to one exemplar + count, every distinct error pattern shown. Use instead of reading raw logs. Give text or path; cluster=false for every distinct exact error + context."),
-        "inputSchema": {"type": "object", "properties": {
-            "text": {"type": "string", "description": "Log text to digest"},
-            "path": {"type": "string", "description": "Log file path"},
-            "context": {"type": "integer", "minimum": 0,
-                        "description": "Context lines around errors (default 2)"},
-            "head": {"type": "integer", "minimum": 0},
-            "tail": {"type": "integer", "minimum": 0},
-            "top": {"type": "integer", "minimum": 0,
-                    "description": "Top repeated patterns to list"},
-            "cluster": {"type": "boolean", "default": True,
-                        "description": "False = legacy exact-error digest"}},
-            "required": []},
-        "handler": t_tokdigest,
-    },
-    {
-        "name": "tokpatch",
-        "description": ("Anchored patch instead of rewriting files. Format: '@file path', '@find'/'@insert-after'/'@insert-before'/'@delete' exact anchors, '@replace'/'@with', '@end'; '@create path' for new files. All anchors verified first; drift refuses everything untouched. Dry-run unless apply=true. Paths relative to root."),
-        "inputSchema": {"type": "object", "properties": {
-            "patch": {"type": "string", "description": "Anchored patch text"},
-            "root": {"type": "string",
-                     "description": "Directory patch paths are relative to"},
-            "apply": {"type": "boolean", "default": False,
-                      "description": "False = check only, write nothing"}},
-            "required": ["patch"]},
-        "handler": t_tokpatch,
-    },
-    {
-        "name": "tokproof",
-        "description": ("Run a build/test command, get a tiny receipt (exit, duration, pass/fail counts, first error, tree hash) instead of full output. Cite it, don't assert. WARNING: executes the command \u2014 trusted commands only."),
-        "inputSchema": {"type": "object", "properties": {
-            "command": {"type": "array", "items": {"type": "string"},
-                        "description": "Command argv, e.g. [\"cargo\", \"test\"]"},
-            "root": {"type": "string",
-                     "description": "Tree to hash (default cwd)"},
-            "hash_paths": {"type": "array", "items": {"type": "string"},
-                           "description": "Extra files/dirs to include in the hash"},
-            "timeout_seconds": {"type": "number", "exclusiveMinimum": 0,
-                                "maximum": 600, "default": 120},
-            "budget_tokens": {"type": "integer", "minimum": 0,
-                              "description": "Output-token ceiling; exit 4 if tripped"},
-            "max_seconds": {"type": "integer", "minimum": 0,
-                            "description": "Duration ceiling; exit 4 if tripped"}},
-            "required": ["command"]},
-        "handler": t_tokproof,
-    },
-    {
-        "name": "tokbrief",
-        "description": ("llms.txt/AGENTS.md repo brief inside a token budget (entry points, map, languages, key files). Onboard without reading the repo. Returns text; write=true writes, refuses overwrite without force=true."),
-        "inputSchema": {"type": "object", "properties": {
-            "dir": {"type": "string", "description": "Repository/directory"},
-            "budget": {"type": "integer", "minimum": 100, "default": 1200,
-                       "description": "Token budget for the brief"},
-            "format": {"type": "string", "enum": ["llms", "agents"],
-                       "default": "llms"},
-            "write": {"type": "boolean", "default": False},
-            "force": {"type": "boolean", "default": False,
-                      "description": "Allow overwriting existing brief"}},
-            "required": []},
-        "handler": t_tokbrief,
-    },
-    {
-        "name": "tokdiag",
-        "description": ("Compiler/test log file -> tiny JSON diagnostics only (kind/file/line/msg, max 50 shown + total). Use instead of reading a failing log."),
-        "inputSchema": {"type": "object", "properties": {
-            "log": {"type": "string",
-                    "description": "Path to the log file to diagnose"}},
-            "required": ["log"]},
-        "handler": t_tokdiag,
-    },
-    {
-        "name": "tokjanitor",
-        "description": ("Read-only disk/cache survey: totals, biggest dirs/files, .git/target/node_modules/cache sizes, top extensions. Use instead of du/find. Never deletes; symlinks not followed. Special dirs summarised by default (totals exact; top files/extensions skip their internals); full=true for full detail."),
-        "inputSchema": {"type": "object", "properties": {
-            "dirs": {"type": "array", "items": {"type": "string"},
-                     "description": "Roots to survey (default ['.'])"},
-            "dir": {"type": "string",
-                    "description": "Single root, alternative to dirs"},
-            "top": {"type": "integer", "minimum": 1, "maximum": 100,
-                    "description": "Top dirs/files to list (default 10)"},
-            "budget": {"type": "integer", "minimum": 100,
-                       "description": "Approx token budget; sizes top lists"},
-            "json": {"type": "boolean", "default": False},
-            "full": {"type": "boolean", "default": False,
-                     "description": "Full detail inside special dirs (slower)"}},
-            "required": []},
-        "handler": t_tokjanitor,
-    },
-    {
-        "name": "tokloop",
-        "description": "Attempt ledger / loop breaker. record each failed attempt (command+error+note hypothesis); signature normalises digits/line numbers. At limit (default 3) same-signature failures: STOP receipt + isError \u2014 halt, summarise tried/learned/root-cause, ask human or change hypothesis. check/status/reset too. State: root/.tokloop.",
-        "inputSchema": {"type": "object", "properties": {
-            "action": {"type": "string",
-                       "enum": ["record", "check", "status", "reset"],
-                       "default": "record"},
-            "command": {"type": "string",
-                        "description": "Failing command"},
-            "error": {"type": "string",
-                      "description": "Error text, relevant lines"},
-            "note": {"type": "string",
-                     "description": "Hypothesis tried"},
-            "limit": {"type": "integer", "minimum": 1, "maximum": 100,
-                      "default": 3},
-            "root": {"type": "string",
-                     "description": "Project dir (state root/.tokloop)"},
-            "state": {"type": "string",
-                      "description": "State file override"},
-            "all": {"type": "boolean", "default": False,
-                    "description": "reset: clear whole ledger"}},
-            "required": []},
-        "handler": t_tokloop,
-    },
-    {
-        "name": "tokweb",
-        "description": "Webpage HTML -> clean markdown: strips script/style/nav/header/footer, keeps headings/links/lists/code, reports tokens before/after. Pipe fetched HTML here instead of reading raw markup. Not a browser (no JS). Give html or path.",
-        "inputSchema": {"type": "object", "properties": {
-            "html": {"type": "string", "description": "Raw HTML"},
-            "path": {"type": "string",
-                     "description": "HTML file path"}},
-            "required": []},
-        "handler": t_tokweb,
-    },
-    {"name":"tokfmt","description":"Format Tok/C-like files: brace indent, trailing-ws/tab/CRLF normalise. mode stdout|check|write; check lists would-change.","inputSchema":{"type":"object","properties":{"files":{"type":"array","items":{"type":"string"}},"mode":{"type":"string","enum":["stdout","check","write"],"default":"stdout"}},"required":["files"]},"handler":t_tokfmt},
-    {"name":"toklint","description":"Lint files: long-line/trailing-ws/tab/TODO/FIXME/duplicate-fn/final-newline, file:line:rule. Findings are a normal answer.","inputSchema":{"type":"object","properties":{"files":{"type":"array","items":{"type":"string"}}},"required":["files"]},"handler":t_toklint},
-    {"name":"tokdeps","description":"Module graph edges (use/import/include/require) + Tok use cycle detection for given files.","inputSchema":{"type":"object","properties":{"files":{"type":"array","items":{"type":"string"}}},"required":["files"]},"handler":t_tokdeps},
-    {"name":"tokbench","description":"Benchmark a command N runs: min/median/max/mean ms + exit tally, JSON. WARNING executes command, trusted only.","inputSchema":{"type":"object","properties":{"command":{"type":"array","items":{"type":"string"}},"runs":{"type":"integer","minimum":1,"maximum":1000,"default":5}},"required":["command"]},"handler":t_tokbench},
-    {"name":"tokdoc","description":"Extract signatures + doc comments from .tok files to markdown/llms with token estimate; read API without whole files.","inputSchema":{"type":"object","properties":{"files":{"type":"array","items":{"type":"string"}},"llms":{"type":"boolean","default":False}},"required":["files"]},"handler":t_tokdoc},
-    {"name":"toksemdiff","description":"Semantic diff two files: added/removed/changed symbols + line/word/token deltas, JSON. Review without raw diff.","inputSchema":{"type":"object","properties":{"old":{"type":"string"},"new":{"type":"string"}},"required":["old","new"]},"handler":t_toksemdiff},
-    {"name":"tokjson","description":"Compact repetitive JSON: array-of-objects -> columnar header+rows, constant columns hoisted, null/missing distinguished; expand=true reverses losslessly. Use before reading API/MCP row payloads (77% saved on 100-row demo). Give json or path.","inputSchema":{"type":"object","properties":{"json":{"type":"string"},"path":{"type":"string"},"expand":{"type":"boolean","default":False}},"required":[]},"handler":t_tokjson},
-    {"name":"tokpin","description":"Prefix-cache guard for prompts: volatile lines (timestamps, session/request ids, UUIDs) moved after the static prefix so provider prompt caching hits. check=true reports volatile lines only (exit 1 = prefix broken, normal answer). Give prompt or path. Review reordering if a volatile line is an instruction header.","inputSchema":{"type":"object","properties":{"prompt":{"type":"string"},"path":{"type":"string"},"check":{"type":"boolean","default":False}},"required":[]},"handler":t_tokpin},
-    {"name":"tokdedup","description":"Scrub long transcripts: exact duplicate blocks (repeated file/tool dumps) replaced by hash tombstones, first kept. Lossy - retain original. min = minimum block chars to dedupe (default 80). Give text or path.","inputSchema":{"type":"object","properties":{"text":{"type":"string"},"path":{"type":"string"},"min":{"type":"integer","minimum":0},"no_header":{"type":"boolean","default":False}},"required":[]},"handler":t_tokdedup},
-    {
-        "name": "tok_compile",
-        "description": ("Compile Tok source to source-annotated assembly (x86_64 or riscv). Call tok_reference first if you don't know Tok."),
-        "inputSchema": {"type": "object", "properties": {
-            "source": {"type": "string", "description": "Complete Tok program"},
-            "target": {"type": "string", "enum": ["x86_64", "riscv"],
-                       "default": "x86_64"},
-            "opt": {"type": "boolean", "default": True}},
-            "required": ["source"]},
-        "handler": t_tok_compile,
-    },
-    {
-        "name": "tok_run",
-        "description": ("Compile and RUN Tok source natively; returns output + exit. WARNING: arbitrary code, temp dir + timeout, not a sandbox, network not blocked. Trusted source only."),
-        "inputSchema": {"type": "object", "properties": {
-            "source": {"type": "string", "description": "Complete Tok program"},
-            "timeout_seconds": {"type": "number", "exclusiveMinimum": 0,
-                                "maximum": 30, "default": 5}},
-            "required": ["source"]},
-        "handler": t_tok_run,
-    },
-    {
-        "name": "tok_reference",
-        "description": ("Tok-for-AI book slice on demand (grammar, types, effects, builtins, mistakes). No topic = intro + sections. Call before writing Tok; DO NOT EMIT list is load-bearing."),
-        "inputSchema": {"type": "object", "properties": {
-            "topic": {"type": "string",
-                      "description": "e.g. 'grammar', 'arena', 'builtins', 'mistakes'"}},
-            "required": []},
-        "handler": t_tok_reference,
-    },
+    {"name":'tokpack',"description":'Pack repo slices under token budget. Query=task keywords. Cache/delta on repeat.',
+     "inputSchema":{'type': 'object', 'properties': {'dir': {'type': 'string'}, 'query': {'type': 'string'}, 'budget': {'type': 'integer', 'minimum': 100, 'default': 4000}, 'delta': {'type': 'boolean', 'default': False}, 'cache': {'type': 'boolean', 'default': True}, 'strict_cache': {'type': 'boolean', 'default': False}, 'cache_dir': {'type': 'string'}}, 'required': ['dir']},"handler":t_tokpack},
+    {"name":'tokindex',"description":'Symbol def/refs/callers/blast/stats. Check before changing a symbol.',
+     "inputSchema":{'type': 'object', 'properties': {'dir': {'type': 'string'}, 'command': {'type': 'string', 'enum': ['def', 'refs', 'callers', 'blast', 'stats'], 'default': 'stats'}, 'name': {'type': 'string'}, 'depth': {'type': 'integer', 'minimum': 1, 'maximum': 10}}, 'required': ['dir']},"handler":t_tokindex},
+    {"name":'tokdigest',"description":'Digest log: cluster repeats, keep distinct errors. Give text or path.',
+     "inputSchema":{'type': 'object', 'properties': {'text': {'type': 'string'}, 'path': {'type': 'string'}, 'context': {'type': 'integer', 'minimum': 0}, 'head': {'type': 'integer', 'minimum': 0}, 'tail': {'type': 'integer', 'minimum': 0}, 'top': {'type': 'integer', 'minimum': 0}, 'cluster': {'type': 'boolean', 'default': True}}, 'required': []},"handler":t_tokdigest},
+    {"name":'tokpatch',"description":'Anchored patch, all-or-nothing. Dry-run unless apply=true.',
+     "inputSchema":{'type': 'object', 'properties': {'patch': {'type': 'string'}, 'root': {'type': 'string'}, 'apply': {'type': 'boolean', 'default': False}}, 'required': ['patch']},"handler":t_tokpatch},
+    {"name":'tokproof',"description":'Run command, tiny receipt: exit/counts/first error/hash. Trusted only.',
+     "inputSchema":{'type': 'object', 'properties': {'command': {'type': 'array', 'items': {'type': 'string'}}, 'root': {'type': 'string'}, 'hash_paths': {'type': 'array', 'items': {'type': 'string'}}, 'timeout_seconds': {'type': 'number', 'exclusiveMinimum': 0, 'maximum': 600, 'default': 120}, 'budget_tokens': {'type': 'integer', 'minimum': 0}, 'max_seconds': {'type': 'integer', 'minimum': 0}}, 'required': ['command']},"handler":t_tokproof},
+    {"name":'tokbrief',"description":'Repo brief (llms.txt) in token budget. stdout unless write=true.',
+     "inputSchema":{'type': 'object', 'properties': {'dir': {'type': 'string'}, 'budget': {'type': 'integer', 'minimum': 100, 'default': 1200}, 'format': {'type': 'string', 'enum': ['llms', 'agents'], 'default': 'llms'}, 'write': {'type': 'boolean', 'default': False}, 'force': {'type': 'boolean', 'default': False}}, 'required': []},"handler":t_tokbrief},
+    {"name":'tokdiag',"description":'Log -> tiny JSON diagnostics. Give text or path.',
+     "inputSchema":{'type': 'object', 'properties': {'log': {'type': 'string'}}, 'required': ['log']},"handler":t_tokdiag},
+    {"name":'tokjanitor',"description":'Read-only disk/cache survey, tiny report. Never deletes.',
+     "inputSchema":{'type': 'object', 'properties': {'dirs': {'type': 'array', 'items': {'type': 'string'}}, 'dir': {'type': 'string'}, 'top': {'type': 'integer', 'minimum': 1, 'maximum': 100}, 'budget': {'type': 'integer', 'minimum': 100}, 'json': {'type': 'boolean', 'default': False}, 'full': {'type': 'boolean', 'default': False}}, 'required': []},"handler":t_tokjanitor},
+    {"name":'tokloop',"description":'Attempt ledger; STOP+exit3 at 3 same failures. Record every failed try.',
+     "inputSchema":{'type': 'object', 'properties': {'action': {'type': 'string', 'enum': ['record', 'check', 'status', 'reset'], 'default': 'record'}, 'command': {'type': 'string'}, 'error': {'type': 'string'}, 'note': {'type': 'string'}, 'limit': {'type': 'integer', 'minimum': 1, 'maximum': 100, 'default': 3}, 'root': {'type': 'string'}, 'state': {'type': 'string'}, 'all': {'type': 'boolean', 'default': False}}, 'required': []},"handler":t_tokloop},
+    {"name":'tokweb',"description":'HTML -> clean markdown + savings. Give html or path. No JS.',
+     "inputSchema":{'type': 'object', 'properties': {'html': {'type': 'string'}, 'path': {'type': 'string'}}, 'required': []},"handler":t_tokweb},
+    {"name":'tokfmt',"description":'Format files (indent/ws). mode stdout|check|write.',
+     "inputSchema":{'type': 'object', 'properties': {'files': {'type': 'array', 'items': {'type': 'string'}}, 'mode': {'type': 'string', 'enum': ['stdout', 'check', 'write'], 'default': 'stdout'}}, 'required': ['files']},"handler":t_tokfmt},
+    {"name":'toklint',"description":'Lint files: file:line:rule. Findings are normal.',
+     "inputSchema":{'type': 'object', 'properties': {'files': {'type': 'array', 'items': {'type': 'string'}}}, 'required': ['files']},"handler":t_toklint},
+    {"name":'tokdeps',"description":'Module edges + Tok use cycles for files.',
+     "inputSchema":{'type': 'object', 'properties': {'files': {'type': 'array', 'items': {'type': 'string'}}}, 'required': ['files']},"handler":t_tokdeps},
+    {"name":'tokbench',"description":'Benchmark command: min/median/max ms. Executes; trusted only.',
+     "inputSchema":{'type': 'object', 'properties': {'command': {'type': 'array', 'items': {'type': 'string'}}, 'runs': {'type': 'integer', 'minimum': 1, 'maximum': 1000, 'default': 5}}, 'required': ['command']},"handler":t_tokbench},
+    {"name":'tokdoc',"description":'Signatures+doc comments from .tok files, markdown/llms.',
+     "inputSchema":{'type': 'object', 'properties': {'files': {'type': 'array', 'items': {'type': 'string'}}, 'llms': {'type': 'boolean', 'default': False}}, 'required': ['files']},"handler":t_tokdoc},
+    {"name":'toksemdiff',"description":'Semantic diff: added/removed/changed symbols + deltas.',
+     "inputSchema":{'type': 'object', 'properties': {'old': {'type': 'string'}, 'new': {'type': 'string'}}, 'required': ['old', 'new']},"handler":t_toksemdiff},
+    {"name":'tokjson',"description":'JSON rows -> columnar, const hoisted. expand reverses. Give json or path.',
+     "inputSchema":{'type': 'object', 'properties': {'json': {'type': 'string'}, 'path': {'type': 'string'}, 'expand': {'type': 'boolean', 'default': False}}, 'required': []},"handler":t_tokjson},
+    {"name":'tokpin',"description":'Move volatile timestamp/id lines after static prompt (cache). check=report only.',
+     "inputSchema":{'type': 'object', 'properties': {'prompt': {'type': 'string'}, 'path': {'type': 'string'}, 'check': {'type': 'boolean', 'default': False}}, 'required': []},"handler":t_tokpin},
+    {"name":'tokdedup',"description":'Duplicate transcript blocks -> tombstones. Lossy; keep original.',
+     "inputSchema":{'type': 'object', 'properties': {'text': {'type': 'string'}, 'path': {'type': 'string'}, 'min': {'type': 'integer', 'minimum': 0}, 'no_header': {'type': 'boolean', 'default': False}}, 'required': []},"handler":t_tokdedup},
+    {"name":'tokread',"description":'Re-read guard: unchanged=stub, changed=hunks. force=full.',
+     "inputSchema":{'type': 'object', 'properties': {'path': {'type': 'string'}, 'force': {'type': 'boolean', 'default': False}, 'state': {'type': 'string'}}, 'required': ['path']},"handler":t_tokread},
+    {"name":'tokskel',"description":'File skeletons: signatures+ranges, bodies elided.',
+     "inputSchema":{'type': 'object', 'properties': {'files': {'type': 'array', 'items': {'type': 'string'}}}, 'required': ['files']},"handler":t_tokskel},
+    {"name":'tokslice',"description":"One symbol's exact lines from a file.",
+     "inputSchema":{'type': 'object', 'properties': {'path': {'type': 'string'}, 'symbol': {'type': 'string'}}, 'required': ['path', 'symbol']},"handler":t_tokslice},
+    {"name":'tokgrep',"description":'Compact literal grep, grouped/capped. Not regex. No match=normal.',
+     "inputSchema":{'type': 'object', 'properties': {'pattern': {'type': 'string'}, 'paths': {'type': 'array', 'items': {'type': 'string'}}, 'max_per_file': {'type': 'integer', 'minimum': 0}, 'max_files': {'type': 'integer', 'minimum': 0}, 'context': {'type': 'integer', 'minimum': 0}, 'ignore_case': {'type': 'boolean', 'default': False}}, 'required': ['pattern']},"handler":t_tokgrep},
+    {"name":'tokcount',"description":'Token estimate + error bar by type. Give text or path.',
+     "inputSchema":{'type': 'object', 'properties': {'text': {'type': 'string'}, 'path': {'type': 'string'}, 'type': {'type': 'string', 'enum': ['code', 'json', 'prose', 'md', 'auto'], 'default': 'auto'}, 'json': {'type': 'boolean', 'default': False}}, 'required': []},"handler":t_tokcount},
+    {"name":'tokstate',"description":'Handoff checkpoint show/add/next; show budget-capped.',
+     "inputSchema":{'type': 'object', 'properties': {'action': {'type': 'string', 'enum': ['show', 'init', 'set', 'add', 'next', 'clear'], 'default': 'show'}, 'file': {'type': 'string'}, 'budget': {'type': 'integer', 'minimum': 30}, 'key': {'type': 'string'}, 'value': {'type': 'string'}, 'kind': {'type': 'string', 'enum': ['decision', 'file', 'failure', 'note']}, 'text': {'type': 'string'}}, 'required': []},"handler":t_tokstate},
+    {"name":'tok_compile',"description":'Compile Tok to asm (x86_64|riscv). Call tok_reference first if new.',
+     "inputSchema":{'type': 'object', 'properties': {'source': {'type': 'string'}, 'target': {'type': 'string', 'enum': ['x86_64', 'riscv'], 'default': 'x86_64'}, 'opt': {'type': 'boolean', 'default': True}}, 'required': ['source']},"handler":t_tok_compile},
+    {"name":'tok_run',"description":'Compile+run Tok natively. Arbitrary code; trusted only.',
+     "inputSchema":{'type': 'object', 'properties': {'source': {'type': 'string'}, 'timeout_seconds': {'type': 'number', 'exclusiveMinimum': 0, 'maximum': 30, 'default': 5}}, 'required': ['source']},"handler":t_tok_run},
+    {"name":'tok_reference',"description":'Tok-for-AI book slice by topic; no topic=contents. Read before writing Tok.',
+     "inputSchema":{'type': 'object', 'properties': {'topic': {'type': 'string'}}, 'required': []},"handler":t_tok_reference},
 ]
 TOOL_MAP = {t["name"]: t for t in TOOLS}
 

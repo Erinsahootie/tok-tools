@@ -5,6 +5,20 @@ minor = feature stage, major = breaking), one version across
 the whole Tok family, recorded in `VERSION`. Full family
 changelog: tok-lang `CHANGELOG.md`.
 
+## 0.4.0 — 2026-12-20
+- Six new tools (25 total, MCP 28), Claude-pitched, all Tok:
+  tokread (re-read guard: unchanged stub ~18 tokens, changed
+  hunks only; corrupt state always full read), tokskel+tokslice
+  (signatures/line ranges ~80% saved, one-symbol fetch ~95%),
+  tokgrep (grouped/capped literal grep, 74-86% vs grep -rn),
+  tokcount (calibrated per-type token estimate + error bar;
+  heuristic, no real tokenizer in sandbox to validate against),
+  tokstate (budget-capped handoff checkpoint). --selftest each,
+  MCP handlers/schemas/tests, tokrun auto-report whitelist.
+- MCP descriptions/schemas shortened terse: tools/list JSON
+  15,228 -> 9,283 chars; tokcount est ~4,478 -> ~2,941 tokens
+  (-34%, resent every call).
+
 ## 0.3.0 — 2026-12-20
 - Three new tools (19 total, MCP 22), Gemini-suggested, all Tok:
   tokjson (JSON array-of-objects -> columnar header+rows, const

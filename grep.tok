@@ -1,0 +1,830 @@
+// tokgrep — compact grep for AI context.
+// `grep -rn` repeats the full path on every hit and prints whole
+// (often very long) lines, so a common pattern floods context.
+// tokgrep prints each matching path once, caps matches per file
+// and files shown, and windows long lines around the match:
+//   # tokgrep searched=N files=F matches=M shown=S skipped=K raw_chars~=R out_chars~=O saved~P%
+//   path/to/file.rs
+//     L123: trimmed line, windowed to ~160 chars with … if long
+//     +N more in file
+// Pattern is a LITERAL substring, always (--fixed/-F accepted as a
+// no-op for grep muscle memory). It is NOT a regex and NOT a glob:
+// "a.c" matches only the three bytes a . c. --ignore-case folds
+// ASCII case only. Directories are walked recursively (extern
+// opendir/readdir idiom copied from pack.tok/index.tok), skipping
+// .git/.hg/.svn/target/build/node_modules/__pycache__/dist/.next/
+// vendor/coverage/.cache, symlinks, files over 2 MiB, and binary
+// files (NUL in the first 8192 bytes). No .gitignore handling.
+// Usage: tokgrep PATTERN [PATH...] [--max-per-file N] [--context N]
+//               [--max-files N] [--ignore-case] [--fixed]
+//        tokgrep --selftest | --version | --help
+// PATH defaults to "."; options may come before/after PATTERN;
+// "--" ends option parsing (for patterns starting with '-').
+extern fn opendir(path:i64) -> i64 !io
+extern fn readdir(d:i64) -> i64 !io
+extern fn closedir(d:i64) -> i32 !io
+extern fn lstat(path:i64, buf:i64) -> i32 !io
+extern fn memcpy(dst:i64, src:i64, n:i64) -> i64
+
+g_max_file := 2097152
+g_files_cap := 60000
+g_path_pool := alloc(u8, 4194304)
+g_path_used := 0
+g_f_off := alloc(i64, 60000)
+g_f_len := alloc(i64, 60000)
+g_f_size := alloc(i64, 60000)
+g_f_ord := alloc(i64, 60000)
+g_nfiles := 0
+g_sort_tmp := alloc(i64, 60000)
+g_root_pool := alloc(u8, 262144)
+g_root_used := 0
+g_r_off := alloc(i64, 4096)
+g_r_len := alloc(i64, 4096)
+g_nroots := 0
+// per-line state; g_line_ord encodes kind: 0 plain, -1 context,
+// 1..cap shown match (ordinal), >cap suppressed match
+g_line_cap := 300000
+g_line_off := alloc(i64, 300000)
+g_line_len := alloc(i64, 300000)
+g_line_pos := alloc(i64, 300000)
+g_line_ord := alloc(i64, 300000)
+g_nlines := 0
+// shown-output records, buffered so the stats header (which needs
+// totals from the whole scan) can print before the body.
+// kind: 0 match, 1 context, 2 "+N more in file", 4 separator
+g_rec_cap := 100000
+g_rec_file := alloc(i64, 100000)
+g_rec_line := alloc(i64, 100000)
+g_rec_kind := alloc(i64, 100000)
+g_rec_off := alloc(i64, 100000)
+g_rec_len := alloc(i64, 100000)
+g_rec_more := alloc(i64, 100000)
+g_nrec := 0
+g_text_pool := alloc(u8, 8388608)
+g_text_used := 0
+g_win := alloc(u8, 512)
+g_win_len := 0
+g_pat := ""
+g_icase := false
+g_max_per := 5
+g_context := 0
+g_max_files := 50
+g_searched := 0
+g_files_with := 0
+g_files_shown := 0
+g_matches := 0
+g_shown := 0
+g_skipped := 0
+g_raw_chars := 0
+g_truncated := false
+
+fn eq(a:[]u8, b:[]u8) -> bool {
+  if len(a) != len(b) { ret false }
+  for i in 0..len(a) { if a[i] != b[i] { ret false } }
+  ret true
+}
+fn starts(s:[]u8, p:[]u8) -> bool {
+  if len(s) < len(p) { ret false }
+  for i in 0..len(p) { if s[i] != p[i] { ret false } }
+  ret true
+}
+fn lower(c:u8) -> u8 {
+  if c >= 'A' && c <= 'Z' { ret c + 32 }
+  ret c
+}
+fn byte_eq(a:u8, b:u8, icase:bool) -> bool {
+  if icase { ret lower(a) == lower(b) }
+  ret a == b
+}
+// first literal-substring match position in line, or -1
+fn find_in(line:[]u8, pat:[]u8, icase:bool) -> i64 {
+  if len(pat) == 0 || len(pat) > len(line) { ret -1 }
+  for i in 0..len(line) - len(pat) + 1 {
+    if byte_eq(line[i], pat[0], icase) {
+      ok := true
+      for j in 1..len(pat) {
+        if !byte_eq(line[i + j], pat[j], icase) {
+          ok = false
+          break
+        }
+      }
+      if ok { ret i }
+    }
+  }
+  ret -1
+}
+fn count_occ(s:[]u8, needle:[]u8) -> i64 {
+  if len(needle) == 0 || len(needle) > len(s) { ret 0 }
+  n := 0
+  for i in 0..len(s) - len(needle) + 1 {
+    if eq(sub(s, i, i + len(needle)), needle) { n += 1 }
+  }
+  ret n
+}
+fn parse_uint(s:[]u8) -> i64 {
+  if len(s) == 0 { ret -1 }
+  n := 0
+  for c in s {
+    if c < '0' || c > '9' { ret -1 }
+    n = n * 10 + i64(c - '0')
+    if n > 1000000000 { ret -1 }
+  }
+  ret n
+}
+fn digits_of(n:i64) -> i64 {
+  v := n
+  d := 1
+  for v >= 10 { v = v / 10; d += 1 }
+  ret d
+}
+fn is_binary(data:[]u8) -> bool {
+  n := len(data)
+  if n > 8192 { n = 8192 }
+  for i in 0..n { if data[i] == 0 { ret true } }
+  ret false
+}
+fn pool_copy(pool:[]u8, used:i64, a:[]u8) -> i64 {
+  if used + len(a) > len(pool) { ret -1 }
+  for i in 0..len(a) { pool[used + i] = a[i] }
+  ret used
+}
+fn file_path_raw(i:i64) -> []u8 {
+  ret sub(g_path_pool, g_f_off[i], g_f_off[i] + g_f_len[i])
+}
+fn add_file(path:[]u8, size:i64) {
+  if g_nfiles >= g_files_cap { g_skipped += 1; ret; }
+  off := pool_copy(g_path_pool, g_path_used, path)
+  if off < 0 { g_skipped += 1; ret; }
+  g_f_off[g_nfiles] = off
+  g_f_len[g_nfiles] = len(path)
+  g_f_size[g_nfiles] = size
+  g_path_used += len(path)
+  g_nfiles += 1
+}
+fn add_root(path:[]u8) -> bool {
+  if g_nroots >= 4096 { ret false }
+  off := pool_copy(g_root_pool, g_root_used, path)
+  if off < 0 { ret false }
+  g_r_off[g_nroots] = off
+  g_r_len[g_nroots] = len(path)
+  g_root_used += len(path)
+  g_nroots += 1
+  ret true
+}
+fn is_skip_dir(name:[]u8) -> bool {
+  if eq(name, ".git") || eq(name, ".hg") || eq(name, ".svn") { ret true }
+  if eq(name, "target") || eq(name, "build") || eq(name, "node_modules") { ret true }
+  if eq(name, "__pycache__") || eq(name, "dist") || eq(name, ".next") { ret true }
+  if eq(name, "vendor") || eq(name, "coverage") || eq(name, ".cache") { ret true }
+  ret false
+}
+fn stat_field(st:[]u8, off:i64, bytes:i64) -> i64 {
+  v := 0
+  mult := 1
+  for i in 0..bytes {
+    v += i64(st[off + i]) * mult
+    mult *= 256
+  }
+  ret v
+}
+// dir must point at NUL-terminated bytes (byte at len(dir) is 0).
+// Copied from index.tok walk_dir; unlike index/pack there is no
+// extension allowlist or .gitignore: any regular file up to 2 MiB
+// is a candidate and the NUL check in scan_data drops binaries.
+fn walk_dir(dir:[]u8, depth:i64) !io {
+  if depth > 40 { ret; }
+  mark := arena_mark()
+  d := opendir(addr(dir))
+  if d == 0 { arena_reset(mark); ret; }
+  namebuf := alloc(u8, 512)
+  for true {
+    e := readdir(d)
+    if e == 0 { break }
+    // glibc dirent: d_reclen u16 at 16, d_type at 18, d_name
+    // at 19. Copy only within d_reclen: a fixed 400-byte copy
+    // reads past the last entry and can segfault at a page edge.
+    memcpy(addr(namebuf), e + 16, 2)
+    reclen := i64(namebuf[0]) + i64(namebuf[1]) * 256
+    ncopy := reclen - 18
+    if ncopy > 256 { ncopy = 256 }
+    if ncopy < 2 { continue }
+    memcpy(addr(namebuf), e + 18, ncopy)
+    namebuf[ncopy] = 0
+    nl := 0
+    for nl < 255 && namebuf[1 + nl] != 0 { nl += 1 }
+    name := sub(namebuf, 1, 1 + nl)
+    if eq(name, ".") || eq(name, "..") { continue }
+    emark := arena_mark()
+    child := alloc(u8, len(dir) + nl + 2)
+    cn := 0
+    for i in 0..len(dir) { child[cn] = dir[i]; cn += 1 }
+    if cn > 0 && child[cn - 1] != '/' { child[cn] = '/'; cn += 1 }
+    for i in 0..nl { child[cn] = name[i]; cn += 1 }
+    child[cn] = 0
+    cpath := sub(child, 0, cn)
+    st := alloc(u8, 256)
+    if lstat(addr(cpath), addr(st)) != 0 {
+      g_skipped += 1
+      arena_reset(emark)
+      continue
+    }
+    mode := stat_field(st, 24, 4)
+    ftype := (mode % 65536) / 4096
+    size := stat_field(st, 48, 8)
+    if ftype == 4 {
+      if is_skip_dir(name) {
+        g_skipped += 1
+      } else {
+        walk_dir(cpath, depth + 1)
+      }
+    } else if ftype == 8 {
+      if size > g_max_file {
+        g_skipped += 1
+      } else {
+        add_file(cpath, size)
+      }
+    } else {
+      // symlinks and special files are not followed in a walk
+      g_skipped += 1
+    }
+    arena_reset(emark)
+  }
+  closedir(d)
+  arena_reset(mark)
+}
+fn cmp_str(a:[]u8, b:[]u8) -> i64 {
+  n := len(a)
+  if len(b) < n { n = len(b) }
+  for i in 0..n {
+    if a[i] != b[i] {
+      if a[i] < b[i] { ret -1 }
+      ret 1
+    }
+  }
+  if len(a) < len(b) { ret -1 }
+  if len(a) > len(b) { ret 1 }
+  ret 0
+}
+fn cmp_idx(a:i64, b:i64) -> i64 {
+  ret cmp_str(file_path_raw(a), file_path_raw(b))
+}
+// merge sort indices in ord[lo..hi) using cmp_idx (from index.tok)
+fn msort(ord:[]i64, lo:i64, hi:i64) {
+  if hi - lo < 2 { ret; }
+  mid := (lo + hi) / 2
+  msort(ord, lo, mid)
+  msort(ord, mid, hi)
+  i := lo
+  j := mid
+  k := lo
+  for i < mid && j < hi {
+    if cmp_idx(ord[i], ord[j]) <= 0 {
+      g_sort_tmp[k] = ord[i]; i += 1
+    } else {
+      g_sort_tmp[k] = ord[j]; j += 1
+    }
+    k += 1
+  }
+  for i < mid { g_sort_tmp[k] = ord[i]; i += 1; k += 1 }
+  for j < hi { g_sort_tmp[k] = ord[j]; j += 1; k += 1 }
+  for t in lo..hi { ord[t] = g_sort_tmp[t] }
+}
+fn sort_files() {
+  for i in 0..g_nfiles { g_f_ord[i] = i }
+  msort(g_f_ord, 0, g_nfiles)
+}
+fn walk_root(root:[]u8) !io {
+  mark := arena_mark()
+  buf := alloc(u8, len(root) + 2)
+  for i in 0..len(root) { buf[i] = root[i] }
+  buf[len(root)] = 0
+  r := sub(buf, 0, len(root))
+  st := alloc(u8, 256)
+  if lstat(addr(r), addr(st)) != 0 {
+    eprint("tokgrep: cannot access ")
+    eprint(root)
+    eprint("\n")
+    g_skipped += 1
+    arena_reset(mark)
+    ret;
+  }
+  mode := stat_field(st, 24, 4)
+  ftype := (mode % 65536) / 4096
+  size := stat_field(st, 48, 8)
+  if ftype == 8 || ftype == 10 {
+    // explicit file (a symlink root is followed by the read);
+    // searched even inside a skipped dir name, binary still drops
+    if ftype == 8 && size > g_max_file {
+      g_skipped += 1
+    } else {
+      add_file(r, size)
+    }
+  } else if ftype == 4 {
+    walk_dir(r, 0)
+  } else {
+    g_skipped += 1
+  }
+  arena_reset(mark)
+}
+fn win_c(c:u8) {
+  if g_win_len < len(g_win) { g_win[g_win_len] = c; g_win_len += 1 }
+}
+fn win_s(s:[]u8) { for c in s { win_c(c) } }
+// Trimmed display text for one line into g_win. Lines over ~160
+// chars are windowed around the match (matchpos < 0 for context:
+// head of line), with … marking each cut side. Tabs and other
+// control bytes become spaces. Window edges avoid splitting a
+// UTF-8 sequence where the cut falls inside one.
+fn window(line:[]u8, matchpos:i64) {
+  g_win_len = 0
+  lo := 0
+  hi := len(line)
+  for lo < hi && (line[lo] == ' ' || line[lo] == 9 || line[lo] == 13) {
+    lo += 1
+  }
+  for hi > lo && (line[hi - 1] == ' ' || line[hi - 1] == 9 ||
+                  line[hi - 1] == 13) {
+    hi -= 1
+  }
+  start := lo
+  end := hi
+  if hi - lo > 160 {
+    // 154 content bytes + up to two 3-byte ellipses = ~160
+    budget := 154
+    if matchpos < 0 {
+      start = lo
+    } else {
+      start = matchpos - 60
+      if start < lo { start = lo }
+      if start + budget > hi { start = hi - budget }
+      if start < lo { start = lo }
+      // keep the whole match visible when it fits the budget
+      if matchpos + len(g_pat) > start + budget &&
+         len(g_pat) <= budget {
+        start = matchpos + len(g_pat) - budget
+      }
+      if start < lo { start = lo }
+    }
+    end = start + budget
+    if end > hi { end = hi }
+    for start < end && (i64(line[start]) & 192) == 128 { start += 1 }
+    for end > start && end < hi && (i64(line[end]) & 192) == 128 {
+      end -= 1
+    }
+  }
+  if start > lo { win_s("…") }
+  for i in start..end {
+    c := line[i]
+    if c < 32 || c == 127 { c = ' ' }
+    win_c(c)
+  }
+  if end < hi { win_s("…") }
+}
+fn add_record(fi:i64, lineno:i64, kind:i64, more:i64) -> bool {
+  if g_nrec >= g_rec_cap { g_truncated = true; ret false }
+  off := g_text_used
+  tlen := 0
+  if kind == 0 || kind == 1 {
+    off = pool_copy(g_text_pool, g_text_used, sub(g_win, 0, g_win_len))
+    if off < 0 { g_truncated = true; ret false }
+    tlen = g_win_len
+    g_text_used += tlen
+  }
+  g_rec_file[g_nrec] = fi
+  g_rec_line[g_nrec] = lineno
+  g_rec_kind[g_nrec] = kind
+  g_rec_off[g_nrec] = off
+  g_rec_len[g_nrec] = tlen
+  g_rec_more[g_nrec] = more
+  g_nrec += 1
+  ret true
+}
+fn should_show() -> bool {
+  ret g_max_files == 0 || g_files_with < g_max_files
+}
+// Scan one file's bytes; updates totals and, if show, buffers the
+// capped/grouped records. Returns matches in this file. A match
+// is a line containing the pattern (grep semantics), however many
+// times the pattern occurs on that line.
+fn scan_data(fi:i64, path:[]u8, data:[]u8, show:bool) -> i64 {
+  if is_binary(data) { g_skipped += 1; ret 0 }
+  g_searched += 1
+  g_nlines = 0
+  i := 0
+  for i < len(data) && g_nlines < g_line_cap {
+    j := i
+    for j < len(data) && data[j] != 10 { j += 1 }
+    hi := j
+    if hi > i && data[hi - 1] == 13 { hi -= 1 }
+    g_line_off[g_nlines] = i
+    g_line_len[g_nlines] = hi - i
+    g_nlines += 1
+    i = j + 1
+  }
+  if i < len(data) { g_truncated = true }
+  found := 0
+  for ln in 0..g_nlines {
+    line := sub(data, g_line_off[ln], g_line_off[ln] + g_line_len[ln])
+    pos := find_in(line, g_pat, g_icase)
+    g_line_pos[ln] = pos
+    if pos >= 0 {
+      found += 1
+      g_line_ord[ln] = found
+      // what `grep -rn` would have printed for this hit
+      g_raw_chars += len(path) + 1 + digits_of(ln + 1) + 1 +
+                     len(line) + 1
+    } else {
+      g_line_ord[ln] = 0
+    }
+  }
+  g_matches += found
+  if found == 0 { ret 0 }
+  g_files_with += 1
+  if !show { ret found }
+  g_files_shown += 1
+  cap := found
+  if g_max_per > 0 && cap > g_max_per { cap = g_max_per }
+  // matches beyond the per-file cap (ord > cap) are suppressed
+  // even as context, so the cap bounds match lines shown
+  if g_context > 0 {
+    for ln in 0..g_nlines {
+      if g_line_ord[ln] >= 1 && g_line_ord[ln] <= cap {
+        lo := ln - g_context
+        if lo < 0 { lo = 0 }
+        hi := ln + g_context
+        if hi >= g_nlines { hi = g_nlines - 1 }
+        for k in lo..hi + 1 {
+          if g_line_ord[k] == 0 { g_line_ord[k] = -1 }
+        }
+      }
+    }
+  }
+  prev := -1
+  for ln in 0..g_nlines {
+    kind := 0
+    if g_line_ord[ln] >= 1 && g_line_ord[ln] <= cap { kind = 1 }
+    if g_line_ord[ln] == -1 { kind = 2 }
+    if kind == 1 || kind == 2 {
+      if g_context > 0 && prev >= 0 && ln > prev + 1 {
+        add_record(fi, 0, 4, 0)
+      }
+      line := sub(data, g_line_off[ln],
+                  g_line_off[ln] + g_line_len[ln])
+      if kind == 1 {
+        window(line, g_line_pos[ln])
+        if add_record(fi, ln + 1, 0, 0) { g_shown += 1 }
+      } else {
+        window(line, -1)
+        add_record(fi, ln + 1, 1, 0)
+      }
+      prev = ln
+    }
+  }
+  if found > cap {
+    add_record(fi, 0, 2, found - cap)
+  }
+  ret found
+}
+fn hidden_files() -> i64 {
+  n := g_files_with - g_files_shown
+  if n < 0 { ret 0 }
+  ret n
+}
+// exact byte length of the body emit_body will print (header
+// excluded, same convention as tokdedup's out_tokens)
+fn body_len() -> i64 {
+  if g_matches == 0 { ret len("no matches\n") }
+  total := 0
+  prev_file := -1
+  for r in 0..g_nrec {
+    if g_rec_file[r] != prev_file {
+      total += len(file_path_raw(g_rec_file[r])) + 1
+      prev_file = g_rec_file[r]
+    }
+    kind := g_rec_kind[r]
+    if kind == 0 || kind == 1 {
+      total += 2 + 1 + digits_of(g_rec_line[r]) + 2 +
+               g_rec_len[r] + 1
+    } else if kind == 2 {
+      total += 3 + digits_of(g_rec_more[r]) + len(" more in file\n")
+    } else {
+      total += len("  --\n")
+    }
+  }
+  if hidden_files() > 0 {
+    total += 1 + digits_of(hidden_files()) +
+             len(" more files (raise --max-files)\n")
+  }
+  if g_truncated { total += len("… output limit reached\n") }
+  ret total
+}
+fn emit_body() !io {
+  if g_matches == 0 { print("no matches\n"); ret; }
+  prev_file := -1
+  for r in 0..g_nrec {
+    if g_rec_file[r] != prev_file {
+      print(file_path_raw(g_rec_file[r]))
+      print("\n")
+      prev_file = g_rec_file[r]
+    }
+    kind := g_rec_kind[r]
+    if kind == 0 || kind == 1 {
+      print("  L")
+      print(g_rec_line[r])
+      if kind == 0 { print(": ") } else { print("- ") }
+      print(sub(g_text_pool, g_rec_off[r],
+                g_rec_off[r] + g_rec_len[r]))
+      print("\n")
+    } else if kind == 2 {
+      print("  +")
+      print(g_rec_more[r])
+      print(" more in file\n")
+    } else {
+      print("  --\n")
+    }
+  }
+  if hidden_files() > 0 {
+    print("+")
+    print(hidden_files())
+    print(" more files (raise --max-files)\n")
+  }
+  if g_truncated { print("… output limit reached\n") }
+}
+fn reset_state() {
+  g_icase = false
+  g_max_per = 5
+  g_context = 0
+  g_max_files = 50
+  g_searched = 0
+  g_files_with = 0
+  g_files_shown = 0
+  g_matches = 0
+  g_shown = 0
+  g_skipped = 0
+  g_raw_chars = 0
+  g_truncated = false
+  g_nfiles = 0
+  g_path_used = 0
+  g_nrec = 0
+  g_text_used = 0
+}
+fn selftest() -> i64 !io {
+  fails := 0
+  // literal matching: regex metachars are plain bytes
+  if find_in("abc", "a.c", false) != -1 { fails += 1 }
+  if find_in("xa.cy", "a.c", false) != 1 { fails += 1 }
+  if find_in("a*c", "*", false) != 1 { fails += 1 }
+  if find_in("Hello", "hello", false) != -1 { fails += 1 }
+  if find_in("Hello", "hello", true) != 0 { fails += 1 }
+  if find_in("HELLO world", "World", true) != 6 { fails += 1 }
+  if find_in("short", "longer-pattern", false) != -1 { fails += 1 }
+  if find_in("anything", "", false) != -1 { fails += 1 }
+  if parse_uint("42") != 42 { fails += 1 }
+  if parse_uint("4x") != -1 { fails += 1 }
+  if parse_uint("") != -1 { fails += 1 }
+  if parse_uint("-1") != -1 { fails += 1 }
+  // window: trim, and long lines windowed around the match
+  g_pat = "hit"
+  window("   hit here   ", 3)
+  if !eq(sub(g_win, 0, g_win_len), "hit here") { fails += 1 }
+  buf := alloc(u8, 500)
+  for i in 0..500 { buf[i] = 'x' }
+  needle := "NEEDLE"
+  for i in 0..len(needle) { buf[250 + i] = needle[i] }
+  g_pat = needle
+  window(sub(buf, 0, 500), 250)
+  if g_win_len > 160 { fails += 1 }
+  if count_occ(sub(g_win, 0, g_win_len), "NEEDLE") != 1 { fails += 1 }
+  if count_occ(sub(g_win, 0, g_win_len), "…") != 2 { fails += 1 }
+  // group cap: 4 matches, cap 2 -> match, match, "+2 more"
+  reset_state()
+  g_pat = "hit"
+  g_max_per = 2
+  add_file("a.txt", 0)
+  n := scan_data(0, "a.txt",
+                 "hit one\nno\nhit two\nhit three\nhit four\n", true)
+  if n != 4 || g_matches != 4 || g_shown != 2 { fails += 1 }
+  if g_files_with != 1 || g_files_shown != 1 || g_searched != 1 {
+    fails += 1
+  }
+  if g_nrec != 3 { fails += 1 }
+  if g_nrec == 3 {
+    if g_rec_kind[0] != 0 || g_rec_line[0] != 1 { fails += 1 }
+    if g_rec_kind[1] != 0 || g_rec_line[1] != 3 { fails += 1 }
+    if g_rec_kind[2] != 2 || g_rec_more[2] != 2 { fails += 1 }
+  }
+  // raw_chars models grep -rn: "a.txt:1:hit one\n" etc.
+  if g_raw_chars != len("a.txt:1:hit one\n") +
+                    len("a.txt:3:hit two\n") +
+                    len("a.txt:4:hit three\n") +
+                    len("a.txt:5:hit four\n") { fails += 1 }
+  if body_len() != len("a.txt\n  L1: hit one\n  L3: hit two\n  +2 more in file\n") {
+    fails += 1
+  }
+  // context: lines around shown matches, separator across a gap,
+  // context lines are not counted as shown matches
+  reset_state()
+  g_pat = "hit"
+  g_context = 1
+  add_file("b.txt", 0)
+  n = scan_data(0, "b.txt", "a\nhit one\nb\nc\nd\nhit two\ne\n", true)
+  if n != 2 || g_shown != 2 { fails += 1 }
+  if g_nrec != 7 { fails += 1 }
+  if g_nrec == 7 {
+    kinds := "1014101"
+    for r in 0..7 {
+      if g_rec_kind[r] != i64(kinds[r] - '0') { fails += 1 }
+    }
+    if g_rec_line[0] != 1 || g_rec_line[1] != 2 { fails += 1 }
+    if g_rec_line[5] != 6 || g_rec_line[6] != 7 { fails += 1 }
+  }
+  // beyond-cap match inside context range stays suppressed
+  reset_state()
+  g_pat = "hit"
+  g_max_per = 1
+  g_context = 2
+  add_file("c.txt", 0)
+  n = scan_data(0, "c.txt", "hit one\nhit two\ntail\n", true)
+  if n != 2 || g_shown != 1 { fails += 1 }
+  // records: match, separator, context(tail), +1 more;
+  // line 2 never shown
+  if g_nrec != 4 { fails += 1 }
+  for r in 0..g_nrec {
+    if g_rec_line[r] == 2 { fails += 1 }
+  }
+  // max-files gate (0 = unlimited)
+  reset_state()
+  g_max_files = 1
+  g_files_with = 0
+  if !should_show() { fails += 1 }
+  g_files_with = 1
+  if should_show() { fails += 1 }
+  g_max_files = 0
+  if !should_show() { fails += 1 }
+  // hidden file: counted in totals, no records buffered
+  reset_state()
+  g_pat = "hit"
+  add_file("d.txt", 0)
+  n = scan_data(0, "d.txt", "hit\n", false)
+  if n != 1 || g_matches != 1 || g_shown != 0 || g_nrec != 0 {
+    fails += 1
+  }
+  if hidden_files() != 1 { fails += 1 }
+  // binary (NUL) and no-match files
+  reset_state()
+  g_pat = "hit"
+  add_file("e.bin", 0)
+  bin := alloc(u8, 8)
+  bin[0] = 'h'; bin[1] = 'i'; bin[2] = 't'; bin[3] = 0
+  bin[4] = 'h'; bin[5] = 'i'; bin[6] = 't'; bin[7] = 10
+  n = scan_data(0, "e.bin", sub(bin, 0, 8), true)
+  if n != 0 || g_skipped != 1 || g_searched != 0 { fails += 1 }
+  reset_state()
+  g_pat = "hit"
+  add_file("f.txt", 0)
+  n = scan_data(0, "f.txt", "nothing here\n", true)
+  if n != 0 || g_matches != 0 || g_searched != 1 { fails += 1 }
+  if body_len() != len("no matches\n") { fails += 1 }
+  // ignore-case scan, multiple hits on one line count once
+  reset_state()
+  g_pat = "hit"
+  g_icase = true
+  add_file("g.txt", 0)
+  n = scan_data(0, "g.txt", "Hit HIT hit\n", true)
+  if n != 1 || g_shown != 1 { fails += 1 }
+  if fails == 0 {
+    print("selftest: all passed\n")
+    ret 0
+  }
+  eprint("selftest: failures\n")
+  ret 1
+}
+fn usage() -> i64 !io {
+  eprint("usage: tokgrep PATTERN [PATH...] [--max-per-file N] [--context N] [--max-files N] [--ignore-case] [--fixed]\n")
+  eprint("       tokgrep --selftest | --version | --help\n")
+  ret 2
+}
+fn help() -> i64 !io {
+  print("tokgrep — compact literal grep: path once, capped matches,\n")
+  print("long lines windowed around the match. Not regex, not glob.\n")
+  print("usage: tokgrep PATTERN [PATH...] [--max-per-file N] [--context N] [--max-files N] [--ignore-case] [--fixed]\n")
+  print("       tokgrep --selftest | --version | --help\n")
+  print("  PATH...           files/dirs, walked recursively (default .)\n")
+  print("  --max-per-file N  match lines shown per file (default 5, 0 = all)\n")
+  print("  --context N       context lines around shown matches (default 0, max 50)\n")
+  print("  --max-files N     files with matches shown (default 50, 0 = all)\n")
+  print("  --ignore-case/-i  ASCII case-insensitive\n")
+  print("  --fixed/-F        no-op: the pattern is always a literal substring\n")
+  print("Exit 0 matches, 1 no matches, 2 usage error.\n")
+  ret 0
+}
+fn main() -> i64 !io {
+  have_pat := false
+  literal := false
+  i := 1
+  for i < nargs() {
+    a := arg(i)
+    if !literal && eq(a, "--") {
+      literal = true
+    } else if !literal && !have_pat && eq(a, "--version") {
+      print("tokgrep 0.4.0\n")
+      ret 0
+    } else if !literal && !have_pat && eq(a, "--selftest") {
+      ret selftest()
+    } else if !literal && !have_pat &&
+              (eq(a, "--help") || eq(a, "-h")) {
+      ret help()
+    } else if !literal && (eq(a, "--ignore-case") || eq(a, "-i")) {
+      g_icase = true
+    } else if !literal && (eq(a, "--fixed") || eq(a, "-F")) {
+      // pattern is always literal; accepted for grep habit
+    } else if !literal && eq(a, "--max-per-file") {
+      i += 1
+      if i >= nargs() { ret usage() }
+      g_max_per = parse_uint(arg(i))
+      if g_max_per < 0 { ret usage() }
+    } else if !literal && starts(a, "--max-per-file=") {
+      g_max_per = parse_uint(sub(a, len("--max-per-file="), len(a)))
+      if g_max_per < 0 { ret usage() }
+    } else if !literal && (eq(a, "--context") || eq(a, "-C")) {
+      i += 1
+      if i >= nargs() { ret usage() }
+      g_context = parse_uint(arg(i))
+      if g_context < 0 || g_context > 50 { ret usage() }
+    } else if !literal && starts(a, "--context=") {
+      g_context = parse_uint(sub(a, len("--context="), len(a)))
+      if g_context < 0 || g_context > 50 { ret usage() }
+    } else if !literal && eq(a, "--max-files") {
+      i += 1
+      if i >= nargs() { ret usage() }
+      g_max_files = parse_uint(arg(i))
+      if g_max_files < 0 { ret usage() }
+    } else if !literal && starts(a, "--max-files=") {
+      g_max_files = parse_uint(sub(a, len("--max-files="), len(a)))
+      if g_max_files < 0 { ret usage() }
+    } else if !literal && len(a) > 1 && a[0] == '-' {
+      ret usage()
+    } else if !have_pat {
+      if len(a) == 0 { ret usage() }
+      g_pat = a
+      have_pat = true
+    } else {
+      if !add_root(a) { ret usage() }
+    }
+    i += 1
+  }
+  if !have_pat { ret usage() }
+  if g_nroots == 0 {
+    if !add_root(".") { ret usage() }
+  }
+  for r in 0..g_nroots {
+    walk_root(sub(g_root_pool, g_r_off[r], g_r_off[r] + g_r_len[r]))
+  }
+  sort_files()
+  for fi in 0..g_nfiles {
+    raw := g_f_ord[fi]
+    path := file_path_raw(raw)
+    show := should_show()
+    mark := arena_mark()
+    r := tryreadfile(path)
+    match r {
+      Ok(text) => { scan_data(raw, path, text, show) }
+      Err(code) => {
+        eprint("tokgrep: cannot read ")
+        eprint(path)
+        eprint("\n")
+        g_skipped += 1
+      }
+    }
+    arena_reset(mark)
+  }
+  out_chars := body_len()
+  saved := 0
+  if g_raw_chars > 0 {
+    if out_chars <= g_raw_chars {
+      saved = (g_raw_chars - out_chars) * 100 / g_raw_chars
+    } else {
+      saved = 0 - (out_chars - g_raw_chars) * 100 / g_raw_chars
+    }
+  }
+  print("# tokgrep searched=")
+  print(g_searched)
+  print(" files=")
+  print(g_files_with)
+  print(" matches=")
+  print(g_matches)
+  print(" shown=")
+  print(g_shown)
+  print(" skipped=")
+  print(g_skipped)
+  print(" raw_chars~=")
+  print(g_raw_chars)
+  print(" out_chars~=")
+  print(out_chars)
+  print(" saved~")
+  print(saved)
+  print("%\n")
+  emit_body()
+  if g_matches > 0 { ret 0 }
+  ret 1
+}

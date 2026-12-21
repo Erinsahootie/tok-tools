@@ -108,7 +108,8 @@ with tempfile.TemporaryDirectory() as td:
                                   "tokdiag", "tokjanitor", "tokloop", "tokweb",
                                   "tokfmt", "toklint", "tokdeps",
                                   "tokbench", "tokdoc", "toksemdiff",
-                                  "tokjson", "tokpin", "tokdedup",
+                                  "tokjson", "tokpin", "tokdedup", "tokread", "tokskel",
+                                  "tokslice", "tokgrep", "tokcount", "tokstate",
                                   "tok_compile", "tok_run", "tok_reference"],
           str(names))
     check("tools-have-schemas",
@@ -369,6 +370,26 @@ with tempfile.TemporaryDirectory() as td:
     res, text = c.text("tokdedup", {"text": blk + "\n\nunique\n\n" + blk + "\n"})
     check("tokdedup-tombstone", not res["isError"]
           and "duplicate of block 1" in text and text.count(blk) == 1, text[:300])
+
+    # tokread / tokskel / tokslice / tokgrep / tokcount / tokstate
+    res, text = c.text("tokskel", {"files": [str(repo / "src" / "arena.rs")]})
+    check("tokskel-sig", not res["isError"] and "arena_reset" in text, text[:300])
+    res, text = c.text("tokslice", {"path": str(repo / "src" / "arena.rs"), "symbol": "arena_reset"})
+    check("tokslice-exact", not res["isError"] and "reset_to" in text, text[:300])
+    res, text = c.text("tokgrep", {"pattern": "arena_reset", "paths": [str(repo)]})
+    check("tokgrep-grouped", not res["isError"] and "arena.rs" in text, text[:300])
+    res, text = c.text("tokcount", {"text": "fn main() { print(1) }", "json": True})
+    check("tokcount-json", not res["isError"] and json.loads(text)["est_tokens"] > 0, text[:300])
+    sf = str(repo / ".tokstate-test")
+    c.text("tokstate", {"action": "init", "file": sf})
+    c.text("tokstate", {"action": "next", "file": sf, "text": "ship it"})
+    res, text = c.text("tokstate", {"action": "show", "file": sf})
+    check("tokstate-show", not res["isError"] and "ship it" in text, text[:300])
+    res, text = c.text("tokread", {"path": str(repo / "src" / "main.rs"), "state": str(repo / "readstate")})
+    check("tokread-first", not res["isError"] and "arena_reset" in text, text[:300])
+    res, text = c.text("tokread", {"path": str(repo / "src" / "main.rs"), "state": str(repo / "readstate")})
+    check("tokread-stub", not res["isError"] and "unchanged" in text and len(text) < 300, text[:300])
+
 
     # tok_compile both targets + error
     src = 'fn main() !io {\n  print("hello from tok\\n")\n}\n'

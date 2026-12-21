@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Integration tests for the nineteen Tok AI tools.
+"""Integration tests for the twenty-five Tok AI tools.
 
-Builds all nineteen with tokc.py into a temp dir, creates synthetic
+Builds all twenty-five with tokc.py into a temp dir, creates synthetic
 fixtures, and asserts behaviour. Exit 0 iff all checks pass.
 """
 import os, subprocess, sys, tempfile, time, pathlib
@@ -32,7 +32,9 @@ with tempfile.TemporaryDirectory() as td:
          ("loop", "tokloop"), ("web", "tokweb"),
          ("fmt", "tokfmt"), ("lint", "toklint"), ("deps", "tokdeps"),
          ("bench", "tokbench"), ("doc", "tokdoc"), ("semdiff", "toksemdiff"),
-         ("json", "tokjson"), ("pin", "tokpin"), ("dedup", "tokdedup")]:
+         ("json", "tokjson"), ("pin", "tokpin"), ("dedup", "tokdedup"),
+         ("read", "tokread"), ("skel", "tokskel"), ("slice", "tokslice"),
+         ("grep", "tokgrep"), ("count", "tokcount"), ("state", "tokstate")]:
         r = run([sys.executable, str(TOK / "tokc.py"), str(ROOT / f"{t}.tok"),
                  "--target", "x86_64", "--elf", "-o", str(td / f"{out}.elf")])
         check(f"build-{out}", r.returncode == 0, r.stderr[-300:])
@@ -670,7 +672,7 @@ with tempfile.TemporaryDirectory() as td:
     r = run([bins["tokjanitor"], str(td / "nope")])
     check("janitor-missing-exit1", r.returncode == 1)
     r = run([bins["tokjanitor"], "--version"])
-    check("janitor-version", r.stdout.strip() == "tokjanitor 0.3.0", r.stdout)
+    check("janitor-version", r.stdout.strip() == "tokjanitor 0.4.0", r.stdout)
     r = run([bins["tokjanitor"], str(jan), "--budget", "200"])
     check("janitor-budget", r.returncode == 0 and len(r.stdout) < 1200,
           f"len={len(r.stdout)}")
@@ -728,7 +730,7 @@ with tempfile.TemporaryDirectory() as td:
     check("loop-reset-cmd", r.returncode == 0
           and "removed 1" in r.stdout, r.stdout)
     r = run([bins["tokloop"], "--version"])
-    check("loop-version", r.stdout.strip() == "tokloop 0.3.0", r.stdout)
+    check("loop-version", r.stdout.strip() == "tokloop 0.4.0", r.stdout)
 
     # --- tokweb ---
     html = ("<html><head><title>T</title><style>.x{color:red}</style>"
@@ -758,7 +760,7 @@ with tempfile.TemporaryDirectory() as td:
           and rep.get("saved_pct", 0) > 50
           and "# Hello" in rep.get("markdown", ""), r.stdout[:300])
     r = run([bins["tokweb"], "--version"])
-    check("web-version", r.stdout.strip() == "tokweb 0.3.0", r.stdout)
+    check("web-version", r.stdout.strip() == "tokweb 0.4.0", r.stdout)
 
     # --- tokproof budget guard ---
     r = run([bins["tokproof"], "--json", "--root", str(repo),
@@ -823,6 +825,40 @@ with tempfile.TemporaryDirectory() as td:
     check("dedup-tombstone", r.returncode == 0
           and "duplicate of block 1" in r.stdout and r.stdout.count(blk) == 1,
           r.stdout[:300])
+
+    # --- tokread / tokskel / tokslice / tokgrep / tokcount / tokstate ---
+    rf = td / "readme_src.tok"
+    rf.write_text("fn alpha() {\n  print(1)\n}\n" + "// filler line\n" * 50)
+    st = str(td / "readstate")
+    r = run([bins["tokread"], "--state", st, str(rf)])
+    check("read-first", r.returncode == 0 and "fn alpha" in r.stdout, r.stdout[:200])
+    r = run([bins["tokread"], "--state", st, str(rf)])
+    check("read-unchanged-stub", r.returncode == 0 and "unchanged" in r.stdout and len(r.stdout) < 200, r.stdout[:200])
+    rf.write_text(rf.read_text().replace("print(1)", "print(2)"))
+    r = run([bins["tokread"], "--state", st, str(rf)])
+    check("read-changed-hunk", r.returncode == 0 and "print(2)" in r.stdout and len(r.stdout) < 800, r.stdout[:300])
+    r = run([bins["tokskel"], str(rf)])
+    check("skel-sig", r.returncode == 0 and "alpha" in r.stdout and "filler" not in r.stdout, r.stdout[:300])
+    r = run([bins["tokslice"], str(rf) + ":alpha"])
+    check("slice-exact", r.returncode == 0 and "print(2)" in r.stdout, r.stdout[:300])
+    r = run([bins["tokslice"], str(rf) + ":nope_nope"])
+    check("slice-missing", r.returncode == 1 and r.stdout == "", r.stdout[:200])
+    r = run([bins["tokgrep"], "arena_reset", str(repo)])
+    check("grep-grouped", r.returncode == 0 and "arena.rs" in r.stdout and "matches=" in r.stdout, r.stdout[:300])
+    r = run([bins["tokgrep"], "zzz_no_match_zzz", str(repo)])
+    check("grep-none", r.returncode == 1, r.stdout[:200])
+    r = run([bins["tokcount"], "--json"], inp="fn main() { print(\"hi\") }\n")
+    import json as _j3
+    try: cj = _j3.loads(r.stdout)
+    except Exception: cj = {}
+    check("count-json", r.returncode == 0 and cj.get("est_tokens", 0) > 0 and "chars_div_4" in cj, r.stdout[:300])
+    sf = str(td / ".tokstate")
+    r = run([bins["tokstate"], "init", "--file", sf])
+    r = run([bins["tokstate"], "add", "decision", "use tokread first", "--file", sf])
+    r = run([bins["tokstate"], "next", "ship it", "--file", sf])
+    r = run([bins["tokstate"], "show", "--file", sf])
+    check("state-show", r.returncode == 0 and "ship it" in r.stdout and "tokread" in r.stdout, r.stdout[:300])
+
 
 print(f"\n{checks - len(fails)}/{checks} checks passed")
 sys.exit(1 if fails else 0)

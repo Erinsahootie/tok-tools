@@ -25,7 +25,8 @@ import clubhouse_report as cr
 
 TOOLS = ("tokpack tokindex tokdigest tokpatch tokproof tokbrief tokdiag "
          "tokjanitor tokloop tokweb tokfmt toklint tokdeps tokbench "
-         "tokdoc toksemdiff tokjson tokpin tokdedup").split()
+         "tokdoc toksemdiff tokjson tokpin tokdedup tokread tokskel "
+         "tokslice tokgrep tokcount tokstate").split()
 
 
 def main(argv):

@@ -17,3 +17,11 @@ tokweb
 tokjson
 tokpin
 tokdedup
+tokread
+tokskel
+tokslice
+tokgrep
+tokcount
+tokstate
+.tokread-state/
+.tokstate
