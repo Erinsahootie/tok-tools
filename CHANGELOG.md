@@ -1,8 +1,10 @@
 # Changelog — tok-tools
 
-Family versioning: semver by stage/round (patch = fixes,
-minor = feature stage, major = breaking), one version across
-the whole Tok family, recorded in `VERSION`. Full family
+Family versioning: semver by stage/round (patch = small
+bugfixes, minor = bigger features, major = breaking),
+recorded in `VERSION`. tok-tools carries its own stage
+number (0.4.0, ahead of the 0.3.0 family bump of
+2026-12-21) and is never downgraded to match. Full family
 changelog: tok-lang `CHANGELOG.md`.
 
 ## 0.4.0 — 2026-12-20
