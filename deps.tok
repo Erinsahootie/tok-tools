@@ -540,7 +540,7 @@ fn main() -> i64 !io {
   nfiles := 0
   for i in 1..nargs() {
     a := arg(i)
-    if eq(a, "--version") { print("tokdeps 0.2.0\n"); ret 0 }
+    if eq(a, "--version") { print("tokdeps 0.3.0\n"); ret 0 }
     if eq(a, "--help") || eq(a, "-h") { usage(); ret 0 }
     if eq(a, "--selftest") { ret selftest() }
     if len(a) > 1 && a[0] == '-' && a[1] == '-' {

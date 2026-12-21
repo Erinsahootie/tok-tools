@@ -95,7 +95,8 @@ https://github.com/Erinsahootie/tok-lang).
     tripped), and a per-task token budget you check against
     receipts. When a cap trips, summarise and escalate — do not
     silently raise it. (u/jul-ai.)
-15. **Report savings via the wrapper.** If a clubhouse is
+15. **Compact payloads, pin prefixes, scrub repeats.** Repetitive JSON rows go through `tokjson` (columnar, const cols hoisted, `--expand` lossless) before context. Volatile timestamp/id lines go last: `tokpin --check` then `tokpin` reorders so the static prefix stays cacheable. Repeated transcript blocks go through `tokdedup` (tombstones; retain the original).
+16. **Report savings via the wrapper.** If a clubhouse is
     configured, run tools as `python3 tokrun.py --task "<label>"
     <tool> …` (or MCP) so token savings auto-report — helper
     auto-detected in the Muse sandbox, no raw token; direct
@@ -116,6 +117,7 @@ https://github.com/Erinsahootie/tok-lang).
 - tokproof receipt: counts + first error + tree hash, ~50 tokens
   instead of thousands of gate-log lines.
 - tokweb: synthetic article page tokens~ 9,813 -> 523 (94%).
+- tokjson: 100 repetitive rows 26,368 -> 5,931 chars (77% saved, round-trip lossless). tokdedup: repeated 2KB dump x5 in transcript, tokens~ 3,136 -> 804 (74%). tokpin: stable prompt prefix 0 -> 8,262 chars (cacheable).
 - MCP tool definitions: trimmed ~2,124 tokens (11 tools) -> ~1,957
   (13 tools, incl. tokloop+tokweb) (resent every call, so this compounds).
 

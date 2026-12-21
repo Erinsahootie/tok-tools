@@ -1,0 +1,876 @@
+// tokjson — schema-first JSON compactor for AI readers, in Tok.
+// JSON arrays of objects repeat every key on every row; an AI
+// pays tokens for that schema again and again. tokjson states
+// the schema once ('# cols:'), hoists columns that are identical
+// in every row into '# const:', and writes one tab-separated row
+// of raw JSON values per line (null = ~, missing key = empty
+// field, nested values kept as minified raw JSON). Anything that
+// is not an array of objects is minified instead. --expand
+// reverses the columnar form back to a JSON array of objects.
+// Usage: tokjson [FILE|-] [--expand]  (stdin if no FILE or '-')
+//        tokjson --version | --selftest | --help
+// Limits: input/output buffers 16 MiB, at most 4096 columns,
+// nesting depth 512. Invalid JSON exits 1 with nothing on stdout.
+extern fn read(fd:i32, ptr:i64, n:i64) -> i64 !io
+
+g_in := ""
+g_pos := 0
+g_depth := 0
+g_err := 0
+g_raw := 0
+g_guess := 0
+g_out := alloc(u8, 16777216)
+g_out_len := 0
+g_body := alloc(u8, 16777216)
+g_body_len := 0
+g_hdr := alloc(u8, 1048576)
+g_hdr_len := 0
+g_wbuf := ""
+g_wlen := 0
+g_wover := false
+g_ncols := 0
+g_rows := 0
+g_koff := alloc(i64, 4096)
+g_klen := alloc(i64, 4096)
+g_foff := alloc(i64, 4096)
+g_flen := alloc(i64, 4096)
+g_pcnt := alloc(i64, 4096)
+g_alleq := alloc(i64, 4096)
+g_isconst := alloc(i64, 4096)
+g_hasconst := alloc(i64, 4096)
+g_roff := alloc(i64, 4096)
+g_rlen := alloc(i64, 4096)
+g_rpres := alloc(i64, 4096)
+g_touched := alloc(i64, 4096)
+g_ntouch := 0
+g_fails := 0
+
+fn eq(a:[]u8, b:[]u8) -> bool {
+  if len(a) != len(b) { ret false }
+  for i in 0..len(a) { if a[i] != b[i] { ret false } }
+  ret true
+}
+fn starts(s:[]u8, p:[]u8) -> bool {
+  if len(s) < len(p) { ret false }
+  for i in 0..len(p) { if s[i] != p[i] { ret false } }
+  ret true
+}
+fn contains(s:[]u8, needle:[]u8) -> bool {
+  if len(needle) > len(s) { ret false }
+  for i in 0..len(s) - len(needle) + 1 {
+    if eq(sub(s, i, i + len(needle)), needle) { ret true }
+  }
+  ret false
+}
+fn find_sub(s:[]u8, needle:[]u8) -> i64 {
+  if len(needle) > len(s) { ret 0 - 1 }
+  for i in 0..len(s) - len(needle) + 1 {
+    if eq(sub(s, i, i + len(needle)), needle) { ret i }
+  }
+  ret 0 - 1
+}
+// does g_in[off..off+n) equal lit?
+fn slice_is(off:i64, n:i64, lit:[]u8) -> bool {
+  if n != len(lit) { ret false }
+  for i in 0..n { if g_in[off + i] != lit[i] { ret false } }
+  ret true
+}
+fn slices_eq(o1:i64, n1:i64, o2:i64, n2:i64) -> bool {
+  if n1 != n2 { ret false }
+  for i in 0..n1 { if g_in[o1 + i] != g_in[o2 + i] { ret false } }
+  ret true
+}
+
+// ---- output writer (target set by w_begin) ----
+fn w_begin(buf:[]u8) {
+  g_wbuf = buf
+  g_wlen = 0
+  g_wover = false
+}
+fn w_c(c:u8) {
+  if g_wlen < len(g_wbuf) {
+    g_wbuf[g_wlen] = c
+    g_wlen += 1
+  } else {
+    g_wover = true
+  }
+}
+fn w_s(s:[]u8) { for c in s { w_c(c) } }
+fn w_sub(off:i64, n:i64) {
+  for i in 0..n { w_c(g_in[off + i]) }
+}
+fn w_int(n:i64) {
+  if n == 0 { w_c('0'); ret; }
+  v := n
+  if v < 0 { w_c('-'); v = 0 - v }
+  tmp := alloc(u8, 24)
+  k := 0
+  for v > 0 {
+    tmp[k] = u8(48 + v % 10)
+    v = v / 10
+    k += 1
+  }
+  for k > 0 {
+    k -= 1
+    w_c(tmp[k])
+  }
+}
+// copy g_in[off..off+n) dropping whitespace outside strings
+fn w_min(off:i64, n:i64) {
+  in_str := false
+  i := 0
+  for i < n {
+    c := g_in[off + i]
+    if in_str {
+      w_c(c)
+      if c == '\\' && i + 1 < n {
+        w_c(g_in[off + i + 1])
+        i += 1
+      } else if c == 34 {
+        in_str = false
+      }
+    } else if c == 34 {
+      in_str = true
+      w_c(c)
+    } else if c != 32 && c != 9 && c != 10 && c != 13 {
+      w_c(c)
+    }
+    i += 1
+  }
+}
+
+// ---- JSON parser / validator over g_in, cursor g_pos ----
+fn skip_ws() {
+  for g_pos < len(g_in) {
+    c := g_in[g_pos]
+    if c != 32 && c != 9 && c != 10 && c != 13 { break }
+    g_pos += 1
+  }
+}
+fn peek() -> i64 {
+  if g_pos < len(g_in) { ret i64(g_in[g_pos]) }
+  ret 0 - 1
+}
+fn is_digit(c:i64) -> bool { ret c >= 48 && c <= 57 }
+fn is_hex(c:u8) -> bool {
+  ret (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+      (c >= 'A' && c <= 'F')
+}
+fn parse_string() -> bool {
+  // g_in[g_pos] == '"'
+  g_pos += 1
+  for g_pos < len(g_in) {
+    c := g_in[g_pos]
+    if c == 34 {
+      g_pos += 1
+      ret true
+    }
+    if c == '\\' {
+      g_pos += 1
+      if g_pos >= len(g_in) { ret false }
+      e := g_in[g_pos]
+      if e == 'u' {
+        if g_pos + 4 >= len(g_in) { ret false }
+        for k in 1..5 {
+          if !is_hex(g_in[g_pos + k]) { ret false }
+        }
+        g_pos += 5
+      } else if e == '"' || e == '\\' || e == '/' || e == 'b' ||
+                e == 'f' || e == 'n' || e == 'r' || e == 't' {
+        g_pos += 1
+      } else {
+        ret false
+      }
+    } else if c < 32 {
+      ret false
+    } else {
+      g_pos += 1
+    }
+  }
+  ret false
+}
+fn parse_number() -> bool {
+  if peek() == 45 { g_pos += 1 }
+  if peek() == 48 {
+    g_pos += 1
+  } else if peek() >= 49 && peek() <= 57 {
+    for is_digit(peek()) { g_pos += 1 }
+  } else {
+    ret false
+  }
+  if peek() == 46 {
+    g_pos += 1
+    if !is_digit(peek()) { ret false }
+    for is_digit(peek()) { g_pos += 1 }
+  }
+  if peek() == 101 || peek() == 69 {
+    g_pos += 1
+    if peek() == 43 || peek() == 45 { g_pos += 1 }
+    if !is_digit(peek()) { ret false }
+    for is_digit(peek()) { g_pos += 1 }
+  }
+  ret true
+}
+fn parse_literal(word:[]u8) -> bool {
+  for i in 0..len(word) {
+    if g_pos + i >= len(g_in) || g_in[g_pos + i] != word[i] {
+      ret false
+    }
+  }
+  g_pos += len(word)
+  ret true
+}
+fn parse_array() -> bool {
+  g_pos += 1
+  skip_ws()
+  if peek() == 93 { g_pos += 1; ret true }
+  for true {
+    if !parse_value() { ret false }
+    skip_ws()
+    if peek() == 44 {
+      g_pos += 1
+    } else if peek() == 93 {
+      g_pos += 1
+      ret true
+    } else {
+      ret false
+    }
+  }
+  ret false
+}
+fn parse_object() -> bool {
+  g_pos += 1
+  skip_ws()
+  if peek() == 125 { g_pos += 1; ret true }
+  for true {
+    skip_ws()
+    if peek() != 34 { ret false }
+    if !parse_string() { ret false }
+    skip_ws()
+    if peek() != 58 { ret false }
+    g_pos += 1
+    if !parse_value() { ret false }
+    skip_ws()
+    if peek() == 44 {
+      g_pos += 1
+    } else if peek() == 125 {
+      g_pos += 1
+      ret true
+    } else {
+      ret false
+    }
+  }
+  ret false
+}
+fn parse_value() -> bool {
+  skip_ws()
+  g_depth += 1
+  if g_depth > 512 {
+    g_depth -= 1
+    ret false
+  }
+  ok := false
+  c := peek()
+  if c == 123 {
+    ok = parse_object()
+  } else if c == 91 {
+    ok = parse_array()
+  } else if c == 34 {
+    ok = parse_string()
+  } else if c == 116 {
+    ok = parse_literal("true")
+  } else if c == 102 {
+    ok = parse_literal("false")
+  } else if c == 110 {
+    ok = parse_literal("null")
+  } else if c == 45 || is_digit(c) {
+    ok = parse_number()
+  }
+  g_depth -= 1
+  ret ok
+}
+fn validate() -> bool {
+  g_pos = 0
+  g_depth = 0
+  if !parse_value() { ret false }
+  skip_ws()
+  ret g_pos == len(g_in)
+}
+fn valid_slice(off:i64, n:i64) -> bool {
+  g_pos = off
+  g_depth = 0
+  if !parse_value() { ret false }
+  ret g_pos == off + n
+}
+// key inner text (between the quotes) must be legal string content
+fn valid_key_inner(off:i64, n:i64) -> bool {
+  i := 0
+  for i < n {
+    c := g_in[off + i]
+    if c == 34 || c < 32 { ret false }
+    if c == '\\' {
+      i += 1
+      if i >= n { ret false }
+      e := g_in[off + i]
+      if e == 'u' {
+        if i + 4 >= n { ret false }
+        for k in 1..5 {
+          if !is_hex(g_in[off + i + k]) { ret false }
+        }
+        i += 4
+      } else if e != '"' && e != '\\' && e != '/' && e != 'b' &&
+                e != 'f' && e != 'n' && e != 'r' && e != 't' {
+        ret false
+      }
+    }
+    i += 1
+  }
+  ret true
+}
+fn strip_bom(input:[]u8) -> []u8 {
+  if len(input) >= 3 && input[0] == 239 && input[1] == 187 &&
+     input[2] == 191 {
+    ret sub(input, 3, len(input))
+  }
+  ret input
+}
+
+// ---- columns ----
+fn find_col(koff:i64, klen:i64) -> i64 {
+  for i in 0..g_ncols {
+    if slices_eq(g_koff[i], g_klen[i], koff, klen) { ret i }
+  }
+  ret 0 - 1
+}
+fn add_col(koff:i64, klen:i64) -> i64 {
+  if g_ncols >= 4096 {
+    g_err = 2
+    ret 0 - 1
+  }
+  i := g_ncols
+  g_ncols += 1
+  g_koff[i] = koff
+  g_klen[i] = klen
+  g_foff[i] = 0
+  g_flen[i] = 0
+  g_pcnt[i] = 0
+  g_alleq[i] = 1
+  g_isconst[i] = 0
+  g_hasconst[i] = 0
+  ret i
+}
+
+// ---- compact: shape check, then two walks over the rows ----
+// true if top level is an array whose elements are all objects
+// (empty array counts: zero rows, zero cols)
+fn shape_is_rows() -> bool {
+  g_pos = 0
+  skip_ws()
+  if peek() != 91 { ret false }
+  g_pos += 1
+  skip_ws()
+  if peek() == 93 { ret true }
+  for true {
+    skip_ws()
+    if peek() != 123 { ret false }
+    g_depth = 0
+    if !parse_value() { ret false }
+    skip_ws()
+    if peek() == 44 {
+      g_pos += 1
+    } else if peek() == 93 {
+      ret true
+    } else {
+      ret false
+    }
+  }
+  ret false
+}
+fn row_member(mode:i64, koff:i64, klen:i64, voff:i64, vlen:i64) {
+  col := find_col(koff, klen)
+  if col < 0 {
+    if mode == 1 {
+      col = add_col(koff, klen)
+    }
+    if col < 0 { ret; }
+  }
+  if g_rpres[col] == 0 {
+    g_rpres[col] = 1
+    g_touched[g_ntouch] = col
+    g_ntouch += 1
+  }
+  // duplicate key in one object: last value wins
+  g_roff[col] = voff
+  g_rlen[col] = vlen
+}
+fn finish_row(mode:i64) {
+  if mode == 1 {
+    g_rows += 1
+    for t in 0..g_ntouch {
+      col := g_touched[t]
+      g_pcnt[col] += 1
+      if g_pcnt[col] == 1 {
+        g_foff[col] = g_roff[col]
+        g_flen[col] = g_rlen[col]
+      } else if !slices_eq(g_foff[col], g_flen[col],
+                            g_roff[col], g_rlen[col]) {
+        g_alleq[col] = 0
+      }
+    }
+  } else {
+    first := true
+    for col in 0..g_ncols {
+      if g_isconst[col] != 0 { continue }
+      if !first { w_c(9) }
+      first = false
+      if g_rpres[col] != 0 {
+        if slice_is(g_roff[col], g_rlen[col], "null") {
+          w_c('~')
+        } else {
+          w_min(g_roff[col], g_rlen[col])
+        }
+      }
+    }
+    w_c(10)
+  }
+  for t in 0..g_ntouch { g_rpres[g_touched[t]] = 0 }
+  g_ntouch = 0
+}
+// mode 1: collect cols/const stats. mode 2: emit body rows.
+// Input already validated as array-of-objects.
+fn walk_rows(mode:i64) {
+  g_pos = 0
+  skip_ws()
+  g_pos += 1
+  skip_ws()
+  if peek() == 93 { ret; }
+  for true {
+    skip_ws()
+    g_pos += 1
+    g_ntouch = 0
+    skip_ws()
+    if peek() == 125 {
+      g_pos += 1
+    } else {
+      for true {
+        skip_ws()
+        kstart := g_pos
+        parse_string()
+        koff := kstart + 1
+        klen := g_pos - kstart - 2
+        skip_ws()
+        g_pos += 1
+        skip_ws()
+        vstart := g_pos
+        g_depth = 0
+        parse_value()
+        row_member(mode, koff, klen, vstart, g_pos - vstart)
+        if g_err != 0 { ret; }
+        skip_ws()
+        if peek() == 44 {
+          g_pos += 1
+        } else {
+          g_pos += 1
+          break
+        }
+      }
+    }
+    finish_row(mode)
+    skip_ws()
+    if peek() == 44 {
+      g_pos += 1
+    } else {
+      break
+    }
+  }
+}
+fn build_hdr(kind:i64) {
+  // kind 0 = columnar, 1 = minified; g_guess = total out chars
+  w_begin(g_hdr)
+  saved := 0
+  if g_raw > 0 { saved = (g_raw - g_guess) * 100 / g_raw }
+  w_s("# tokjson 0.3.0 ")
+  if kind == 0 {
+    w_s("rows=")
+    w_int(g_rows)
+  } else {
+    w_s("minified")
+  }
+  w_s(" raw=")
+  w_int(g_raw)
+  w_s(" chars (~")
+  w_int(g_raw / 4)
+  w_s(" tok) out=")
+  w_int(g_guess)
+  w_s(" chars (~")
+  w_int(g_guess / 4)
+  w_s(" tok) saved=")
+  w_int(saved)
+  w_s("%\n")
+  if kind == 0 {
+    w_s("# cols:")
+    for col in 0..g_ncols {
+      w_c(9)
+      w_sub(g_koff[col], g_klen[col])
+    }
+    w_c(10)
+    w_s("# const:")
+    for col in 0..g_ncols {
+      if g_isconst[col] == 0 { continue }
+      w_c(9)
+      w_sub(g_koff[col], g_klen[col])
+      w_c('=')
+      if slice_is(g_foff[col], g_flen[col], "null") {
+        w_c('~')
+      } else {
+        w_min(g_foff[col], g_flen[col])
+      }
+    }
+    w_c(10)
+  }
+  g_hdr_len = g_wlen
+}
+// header (with exact out-size, fixed point) + body -> g_out
+fn assemble(kind:i64) -> i64 {
+  g_guess = g_body_len + 256
+  for i in 0..6 {
+    build_hdr(kind)
+    if g_wover { ret 2 }
+    actual := g_hdr_len + g_body_len
+    if actual == g_guess { break }
+    g_guess = actual
+  }
+  w_begin(g_out)
+  w_s(sub(g_hdr, 0, g_hdr_len))
+  w_s(sub(g_body, 0, g_body_len))
+  g_out_len = g_wlen
+  if g_wover { ret 2 }
+  ret 0
+}
+fn do_compact(input:[]u8) -> i64 {
+  g_in = strip_bom(input)
+  g_err = 0
+  g_raw = len(g_in)
+  if !validate() { ret 1 }
+  if shape_is_rows() {
+    g_ncols = 0
+    g_rows = 0
+    for i in 0..4096 { g_rpres[i] = 0 }
+    walk_rows(1)
+    if g_err != 0 { ret g_err }
+    for col in 0..g_ncols {
+      if g_rows > 0 && g_pcnt[col] == g_rows && g_alleq[col] != 0 {
+        g_isconst[col] = 1
+      }
+    }
+    w_begin(g_body)
+    walk_rows(2)
+    if g_err != 0 { ret g_err }
+    if g_wover { ret 2 }
+    g_body_len = g_wlen
+    ret assemble(0)
+  }
+  w_begin(g_body)
+  w_min(0, len(g_in))
+  w_c(10)
+  if g_wover { ret 2 }
+  g_body_len = g_wlen
+  ret assemble(1)
+}
+
+// ---- expand: columnar form back to a JSON array of objects ----
+// split g_in[a..b) on tabs into g_roff/g_rlen; returns field count
+// (empty range = one empty field), or -1 if over 4096 fields
+fn split_fields(a:i64, b:i64) -> i64 {
+  n := 0
+  start := a
+  i := a
+  for i <= b {
+    if i == b || g_in[i] == 9 {
+      if n >= 4096 { ret 0 - 1 }
+      g_roff[n] = start
+      g_rlen[n] = i - start
+      n += 1
+      start = i + 1
+    }
+    i += 1
+  }
+  ret n
+}
+fn emit_member(first:bool, col:i64, voff:i64, vlen:i64) -> bool {
+  if !first { w_c(',') }
+  w_c('"')
+  w_sub(g_koff[col], g_klen[col])
+  w_s("\":")
+  if slice_is(voff, vlen, "~") {
+    w_s("null")
+  } else {
+    if !valid_slice(voff, vlen) { ret false }
+    w_sub(voff, vlen)
+  }
+  ret true
+}
+fn do_expand(input:[]u8) -> i64 {
+  g_in = strip_bom(input)
+  g_err = 0
+  g_ncols = 0
+  seen_cols := false
+  body_started := false
+  rows_done := 0
+  w_begin(g_out)
+  w_c('[')
+  ls := 0
+  for ls < len(g_in) {
+    le := ls
+    for le < len(g_in) && g_in[le] != 10 { le += 1 }
+    lend := le
+    if lend > ls && g_in[lend - 1] == 13 { lend -= 1 }
+    line := sub(g_in, ls, lend)
+    if starts(line, "# cols:") {
+      if seen_cols || body_started { ret 1 }
+      seen_cols = true
+      rest := ls + 7
+      if rest < lend {
+        if g_in[rest] != 9 { ret 1 }
+        nf := split_fields(rest + 1, lend)
+        if nf < 0 { ret 2 }
+        for f in 0..nf {
+          if !valid_key_inner(g_roff[f], g_rlen[f]) { ret 1 }
+          if add_col(g_roff[f], g_rlen[f]) < 0 { ret 2 }
+        }
+      }
+    } else if starts(line, "# const:") {
+      if !seen_cols || body_started { ret 1 }
+      rest := ls + 8
+      if rest < lend {
+        if g_in[rest] != 9 { ret 1 }
+        nf := split_fields(rest + 1, lend)
+        if nf < 0 { ret 2 }
+        for f in 0..nf {
+          foff := g_roff[f]
+          flen := g_rlen[f]
+          epos := 0 - 1
+          for k in 0..flen {
+            if g_in[foff + k] == '=' && epos < 0 { epos = k }
+          }
+          if epos < 0 { ret 1 }
+          col := find_col(foff, epos)
+          if col < 0 || g_hasconst[col] != 0 { ret 1 }
+          voff := foff + epos + 1
+          vlen := flen - epos - 1
+          if vlen == 0 { ret 1 }
+          if !slice_is(voff, vlen, "~") &&
+             !valid_slice(voff, vlen) {
+            ret 1
+          }
+          g_hasconst[col] = 1
+          g_foff[col] = voff
+          g_flen[col] = vlen
+        }
+      }
+    } else if len(line) > 0 && line[0] == '#' {
+      if body_started { ret 1 }
+      // stats / other comment lines: ignored
+    } else {
+      if !seen_cols { ret 1 }
+      body_started = true
+      nconst := 0
+      for col in 0..g_ncols {
+        if g_hasconst[col] != 0 { nconst += 1 }
+      }
+      expected := g_ncols - nconst
+      nf := split_fields(ls, lend)
+      if nf < 0 { ret 2 }
+      if lend == ls && expected == 0 { nf = 0 }
+      if nf != expected { ret 1 }
+      // copy fields: emit_member/valid_slice reuse g_pos, not fields,
+      // but split arrays are g_roff/g_rlen, read before any re-split
+      if rows_done > 0 { w_c(',') }
+      rows_done += 1
+      w_c('{')
+      first := true
+      fi := 0
+      for col in 0..g_ncols {
+        if g_hasconst[col] != 0 {
+          if !emit_member(first, col, g_foff[col], g_flen[col]) {
+            ret 1
+          }
+          first = false
+        } else {
+          foff := g_roff[fi]
+          flen := g_rlen[fi]
+          fi += 1
+          if flen > 0 {
+            if !emit_member(first, col, foff, flen) { ret 1 }
+            first = false
+          }
+        }
+      }
+      w_c('}')
+      if g_wover { ret 2 }
+    }
+    ls = le + 1
+  }
+  if !seen_cols { ret 1 }
+  w_s("]\n")
+  g_out_len = g_wlen
+  if g_wover { ret 2 }
+  ret 0
+}
+
+// ---- selftest ----
+fn check(ok:bool, msg:[]u8) !io {
+  if !ok {
+    g_fails += 1
+    eprint("FAIL ")
+    eprint(msg)
+    eprint("\n")
+  }
+}
+fn dup_out() -> []u8 {
+  b := alloc(u8, g_out_len + 1)
+  for i in 0..g_out_len { b[i] = g_out[i] }
+  ret sub(b, 0, g_out_len)
+}
+fn selftest() -> i64 !io {
+  g_fails = 0
+  sample := "[{\"src\":\"api\",\"id\":1,\"name\":\"a\\tb|c\\\"d\",\"tag\":null,\"meta\":{\"x\":[1, 2]}},{\"src\":\"api\",\"id\":2,\"name\":\"bob\",\"meta\":{\"x\":[3]}},{\"src\":\"api\",\"id\":3,\"name\":\"cy\",\"tag\":\"z\",\"meta\":null}]"
+  check(do_compact(sample) == 0, "compact sample")
+  packed := dup_out()
+  check(contains(packed, "# cols:\tsrc\tid\tname\ttag\tmeta"),
+        "cols order")
+  check(contains(packed, "# const:\tsrc=\"api\""), "const hoisted")
+  check(contains(packed, "1\t\"a\\tb|c\\\"d\"\t~\t{\"x\":[1,2]}"),
+        "row1 null+nested+escapes")
+  check(contains(packed, "2\t\"bob\"\t\t{\"x\":[3]}"),
+        "row2 missing key empty field")
+  check(contains(packed, "3\t\"cy\"\t\"z\"\t~"), "row3")
+  check(do_expand(packed) == 0, "expand sample")
+  back := dup_out()
+  check(contains(back, "{\"src\":\"api\",\"id\":1,\"name\":\"a\\tb|c\\\"d\",\"tag\":null,\"meta\":{\"x\":[1,2]}}"),
+        "roundtrip row1")
+  check(contains(back, "{\"src\":\"api\",\"id\":2,\"name\":\"bob\",\"meta\":{\"x\":[3]}}"),
+        "roundtrip row2 missing stays missing")
+  check(contains(back, "{\"src\":\"api\",\"id\":3,\"name\":\"cy\",\"tag\":\"z\",\"meta\":null}"),
+        "roundtrip row3")
+  // re-compacting the expansion reproduces cols/const/body exactly
+  check(do_compact(back) == 0, "recompact")
+  again := dup_out()
+  pa := find_sub(packed, "# cols:")
+  pb := find_sub(again, "# cols:")
+  check(pa >= 0 && pb >= 0 &&
+        eq(sub(packed, pa, len(packed)), sub(again, pb, len(again))),
+        "roundtrip stable")
+  // minify path: not an array of objects
+  check(do_compact(" { \"a\" : [ 1 , 2 ] , \"b\" : \"x y\" } ") == 0,
+        "minify object")
+  check(contains(dup_out(), "{\"a\":[1,2],\"b\":\"x y\"}"),
+        "minify body")
+  check(do_compact("[1, 2, {\"a\": true}]") == 0, "minify mixed array")
+  check(contains(dup_out(), "[1,2,{\"a\":true}]"), "minify mixed body")
+  // empty array and single all-const row round-trip
+  check(do_compact("[]") == 0, "compact empty")
+  check(do_expand(dup_out()) == 0 && eq(dup_out(), "[]\n"),
+        "empty roundtrip")
+  check(do_compact("[{\"a\":1}]") == 0, "compact one row")
+  check(contains(dup_out(), "# const:\ta=1"), "one row all const")
+  check(do_expand(dup_out()) == 0 && eq(dup_out(), "[{\"a\":1}]\n"),
+        "one row roundtrip")
+  // invalid input rejected, expand needs the columnar header
+  check(do_compact("{bad") != 0, "invalid object rejected")
+  check(do_compact("[1,]") != 0, "trailing comma rejected")
+  check(do_compact("") != 0, "empty rejected")
+  check(do_compact("[{\"a\":01}]") != 0, "bad number rejected")
+  check(do_expand("hello\n") != 0, "expand non-columnar rejected")
+  check(do_expand("# cols:\ta\n1\t2\n") != 0,
+        "expand wrong field count rejected")
+  if g_fails == 0 {
+    print("selftest: all passed\n")
+    ret 0
+  }
+  eprint("selftest: failures\n")
+  ret 1
+}
+
+fn usage() !io {
+  eprint("usage: tokjson [FILE|-] [--expand]  (stdin if no FILE)\n")
+  eprint("       tokjson --version | --selftest | --help\n")
+}
+fn main() -> i64 !io {
+  path := ""
+  have_path := false
+  expand := false
+  i := 1
+  for i < nargs() {
+    a := arg(i)
+    if eq(a, "--version") { print("tokjson 0.3.0\n"); ret 0 }
+    else if eq(a, "--selftest") { ret selftest() }
+    else if eq(a, "--help") || eq(a, "-h") {
+      print("usage: tokjson [FILE|-] [--expand]  (stdin if no FILE)\n")
+      print("       tokjson --version | --selftest | --help\n")
+      print("Default: JSON array of objects -> '# cols:'/'# const:'\n")
+      print("header + tab-separated rows (null = ~, missing = empty);\n")
+      print("other JSON is minified. --expand reverses the columnar\n")
+      print("form back to a JSON array of objects. See tokjson.md.\n")
+      ret 0
+    }
+    else if eq(a, "--expand") { expand = true }
+    else if eq(a, "-") {
+      if have_path { usage(); ret 2 }
+      have_path = true
+      path = a
+    }
+    else if len(a) > 1 && a[0] == '-' { usage(); ret 2 }
+    else if !have_path { path = a; have_path = true }
+    else { usage(); ret 2 }
+    i += 1
+  }
+  data := ""
+  if have_path && !eq(path, "-") {
+    r := tryreadfile(path)
+    match r {
+      Ok(text) => { data = text }
+      Err(code) => {
+        eprint("tokjson: cannot read file\n")
+        ret 1
+      }
+    }
+  } else {
+    buf := alloc(u8, 16777216)
+    n := 0
+    for true {
+      got := read(0, addr(buf) + n, len(buf) - n)
+      if got <= 0 { break }
+      n += got
+      if n >= len(buf) {
+        one := alloc(u8, 1)
+        if read(0, addr(one), 1) > 0 {
+          eprint("tokjson: input too large (16 MiB limit)\n")
+          ret 1
+        }
+        break
+      }
+    }
+    data = sub(buf, 0, n)
+  }
+  status := 0
+  if expand {
+    status = do_expand(data)
+  } else {
+    status = do_compact(data)
+  }
+  if status == 2 {
+    eprint("tokjson: too large (16 MiB / 4096 column limit)\n")
+    ret 1
+  }
+  if status != 0 {
+    if expand {
+      eprint("tokjson: invalid columnar input\n")
+    } else {
+      eprint("tokjson: invalid JSON\n")
+    }
+    ret 1
+  }
+  print(sub(g_out, 0, g_out_len))
+  ret 0
+}

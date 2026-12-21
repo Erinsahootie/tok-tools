@@ -7,6 +7,7 @@ tokpatch (anchored patcher), tokproof (proof receipts), tokbrief
 (read-only disk/cache survey), tokloop (attempt ledger / loop
 breaker), tokweb (HTML -> markdown), tokfmt, toklint,
 tokdeps, tokbench, tokdoc, toksemdiff,
+tokjson, tokpin, tokdedup,
 plus an MCP server exposing them
 and the Tok compiler to other AIs. MIT. Copy-paste hard rules
 for other projects: FOR-AI.md.
@@ -46,6 +47,7 @@ for other projects: FOR-AI.md.
   result; feed back only the failing command + relevant error.
 - Webpages: pipe fetched HTML through `./tokweb` before reading
   it; never ingest raw HTML/nav/scripts into context.
+- Repetitive JSON/API payloads: `./tokjson FILE` columnar (const cols hoisted, `--expand` reverses losslessly) instead of reading raw rows. Prompt assembly: `./tokpin --check prompt.md`, then `./tokpin prompt.md` moves volatile timestamp/id lines after the static prefix so prompt caching hits. Long transcripts with repeated dumps: `./tokdedup history.md` tombstones exact duplicate blocks (lossy; retain original).
 - Format/lint/deps: `./tokfmt --check FILE`, `./toklint FILE`,
   `./tokdeps FILE...` (cycles exit 1). Bench: `./tokbench --runs 5 -- cmd`.
   Docs: `./tokdoc --llms FILE.tok`. Review: `./toksemdiff OLD NEW`.
@@ -61,11 +63,11 @@ for other projects: FOR-AI.md.
 Needs sibling `../tok-lang` (override `TOK_LANG=`), Python 3, clang.
 
 ```sh
-./build.sh                 # tokc.py compiles all sixteen .tok tools
+./build.sh                 # tokc.py compiles all nineteen .tok tools
 ./build.sh --selfhost      # self-hosted Tok compiler compiles them
 python3 tests/run_tests.py       # tool integration checks
 python3 mcp/tests/test_mcp.py    # MCP protocol + tool checks
-for t in tokpack tokindex tokdigest tokpatch tokproof tokbrief tokdiag tokjanitor tokloop tokweb tokfmt toklint tokdeps tokbench tokdoc toksemdiff; do ./$t --selftest; done
+for t in tokpack tokindex tokdigest tokpatch tokproof tokbrief tokdiag tokjanitor tokloop tokweb tokfmt toklint tokdeps tokbench tokdoc toksemdiff tokjson tokpin tokdedup; do ./$t --selftest; done
 ```
 
 ## Identity — Bright & Cool (vibrant)
@@ -85,7 +87,8 @@ ring O only (no X, no fill). Full table: README "Identity".
 
 Sources are `pack.tok`, `index.tok`, `digest.tok`, `patch.tok`,
 `proof.tok`, `brief.tok`, `diag.tok`, `janitor.tok`, `loop.tok`, `web.tok`,
-`fmt.tok`, `lint.tok`, `deps.tok`, `bench.tok`, `doc.tok`, `semdiff.tok`. The tools predate Tok modules (`use`), so the shared core
+`fmt.tok`, `lint.tok`, `deps.tok`, `bench.tok`, `doc.tok`, `semdiff.tok`,
+`json.tok`, `pin.tok`, `dedup.tok`. The tools predate Tok modules (`use`), so the shared core
 (directory walking via `extern fn` libc, string helpers, sorting)
 is duplicated in pack/index/proof/brief —
 keep copies in sync. Read `../tok-lang/book/Tok-for-AI.md`

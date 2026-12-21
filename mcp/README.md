@@ -33,7 +33,7 @@ Needs Python 3, `clang`, and sibling checkouts:
 ```sh
 git clone https://github.com/Erinsahootie/tok-lang
 git clone https://github.com/Erinsahootie/tok-tools
-cd tok-tools && ./build.sh        # builds all sixteen Tok tools
+cd tok-tools && ./build.sh        # builds all nineteen Tok tools
 python3 mcp/tests/test_mcp.py     # protocol/tool checks
 ```
 

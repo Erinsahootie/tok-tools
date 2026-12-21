@@ -1,6 +1,6 @@
 # tok-tools
 
-> Sixteen tools an AI reaches for daily, written in Tok (the
+> Nineteen tools an AI reaches for daily, written in Tok (the
 > token-efficient language designed for an AI author), plus an
 > MCP server that exposes them — and the Tok compiler — to any
 > MCP-capable AI. MIT licence. An AI's biggest cost is reading;
@@ -51,6 +51,9 @@
   links, lists, code, quotes; header reports tokens before/after
   (synthetic article: 94% saved). `curl -s URL | ./tokweb`.
   Not a browser, no JS. Credit: r/AI_Agents (tokweb.md).
+- **tokjson** (`json.tok`): JSON array-of-objects -> columnar header+rows, const cols hoisted, `--expand` lossless reverse (100 rows: 77% saved). `./tokjson FILE`.
+- **tokpin** (`pin.tok`): volatile timestamp/id lines moved after static prompt prefix for prompt-cache hits; `--check` reports, exit 1 if prefix broken.
+- **tokdedup** (`dedup.tok`): exact duplicate transcript blocks -> tombstones (hash id); lossy, retain original (74% on repeated-dump demo).
 - **tokpack cache**: saved packs on by default, keyed by
   query+options+content hash; repeat on unchanged tree = cache
   hit header + cached pack; `--no-cache` / `--cache-dir DIR`.
@@ -60,10 +63,11 @@
 ## MCP server (for AIs)
 
 [mcp/tok_mcp_server.py](mcp/tok_mcp_server.py) — stdio JSON-RPC,
-Python stdlib only. Tools (13): `tokpack` (cache on by default), `tokindex`,
+Python stdlib only. Tools (22): `tokpack` (cache on by default), `tokindex`,
 `tokdigest`, `tokpatch` (dry-run unless apply=true), `tokproof`,
 `tokbrief`, `tokdiag`, `tokjanitor`, `tokloop`, `tokweb`,
 `tokfmt`, `toklint`, `tokdeps`, `tokbench`, `tokdoc`, `toksemdiff`,
+`tokjson`, `tokpin`, `tokdedup`,
 `tok_compile` (Tok →
 RISC-V/x86-64 assembly), `tok_run` (compile + run natively;
 executes code, not a sandbox), `tok_reference` (Tok-for-AI book
@@ -99,6 +103,7 @@ ring O only. Detail: README "Identity".
   [tokproof.md](tokproof.md), [tokbrief.md](tokbrief.md),
   [tokdiag.md](tokdiag.md), [tokjanitor.md](tokjanitor.md),
   [tokloop.md](tokloop.md),
-  [tokweb.md](tokweb.md)
+  [tokweb.md](tokweb.md), [tokjson.md](tokjson.md),
+  [tokpin.md](tokpin.md), [tokdedup.md](tokdedup.md)
 - Tok language: https://github.com/Erinsahootie/tok-lang
   (read book/Tok-for-AI.md before writing Tok)

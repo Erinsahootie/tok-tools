@@ -5,7 +5,15 @@ minor = feature stage, major = breaking), one version across
 the whole Tok family, recorded in `VERSION`. Full family
 changelog: tok-lang `CHANGELOG.md`.
 
-## Unreleased
+## 0.3.0 — 2026-12-20
+- Three new tools (19 total, MCP 22), Gemini-suggested, all Tok:
+  tokjson (JSON array-of-objects -> columnar header+rows, const
+  cols hoisted, --expand lossless; 100 rows 77% saved), tokpin
+  (volatile timestamp/id lines after static prompt prefix for
+  prompt-cache hits; --check exit 1 on broken prefix; stable
+  prefix 0 -> 8,262 chars in demo), tokdedup (exact duplicate
+  transcript blocks -> hash tombstones; 74% on repeated-dump
+  demo). --selftest each, MCP handlers/schemas/tests.
 - Identity: Bright & Cool vibrant palette adopted (README +
   AGENTS); audit found no old Pluto palette, UI, colour, or
   window controls in these plain-text CLI tools to replace.

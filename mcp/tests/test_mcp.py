@@ -108,6 +108,7 @@ with tempfile.TemporaryDirectory() as td:
                                   "tokdiag", "tokjanitor", "tokloop", "tokweb",
                                   "tokfmt", "toklint", "tokdeps",
                                   "tokbench", "tokdoc", "toksemdiff",
+                                  "tokjson", "tokpin", "tokdedup",
                                   "tok_compile", "tok_run", "tok_reference"],
           str(names))
     check("tools-have-schemas",
@@ -349,6 +350,25 @@ with tempfile.TemporaryDirectory() as td:
     check("tokweb-report", rep.get("saved_pct", 0) > 0
           and rep.get("tokens_after", 999) < rep.get("tokens_before", 0),
           str(rep))
+
+    # tokjson / tokpin / tokdedup
+    rows = [{"id": i, "kind": "row", "v": i * 2, "note": None} for i in range(20)]
+    res, text = c.text("tokjson", {"json": json.dumps(rows)})
+    check("tokjson-columnar", not res["isError"] and "# cols:" in text
+          and 'kind="row"' in text, text[:300])
+    res, text2 = c.text("tokjson", {"json": text, "expand": True})
+    check("tokjson-roundtrip", not res["isError"]
+          and json.loads(text2) == rows, text2[:300])
+    prompt = "Current date: 2026-12-20 17:32:00\nSession id: abcdef0123456789\n" + "Static rule line.\n" * 10
+    res, text = c.text("tokpin", {"prompt": prompt, "check": True})
+    check("tokpin-check", "volatile" in text.lower() or "line 1" in text, text[:300])
+    res, text = c.text("tokpin", {"prompt": prompt})
+    check("tokpin-reorder", text.startswith("Static rule")
+          and "tok-pin:volatile" in text, text[:300])
+    blk = "repeated dump " + "x" * 200
+    res, text = c.text("tokdedup", {"text": blk + "\n\nunique\n\n" + blk + "\n"})
+    check("tokdedup-tombstone", not res["isError"]
+          and "duplicate of block 1" in text and text.count(blk) == 1, text[:300])
 
     # tok_compile both targets + error
     src = 'fn main() !io {\n  print("hello from tok\\n")\n}\n'

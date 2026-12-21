@@ -1,6 +1,6 @@
 # tok-tools — AI tools written in Tok
 
-Sixteen tools an AI reaches for daily, written in
+Nineteen tools an AI reaches for daily, written in
 [Tok](../tok-lang) itself: few tokens, no undefined behaviour,
 effects in signatures, predictable assembly. MIT licence.
 
@@ -22,6 +22,9 @@ effects in signatures, predictable assembly. MIT licence.
 | **tokbench** | `bench.tok` | Benchmark harness: runs/warmup, min/median/max/mean ms, exit tally |
 | **tokdoc** | `doc.tok` | Docs from .tok: signatures + doc comments, markdown/llms, token estimate |
 | **toksemdiff** | `semdiff.tok` | Semantic diff: added/removed/changed symbols + size deltas |
+| **tokjson** | `json.tok` | JSON compactor: array-of-objects -> columnar header+rows, const cols hoisted, `--expand` lossless reverse |
+| **tokpin** | `pin.tok` | Prefix-cache guard: volatile lines (timestamps/ids) moved after static prompt, `--check` reports |
+| **tokdedup** | `dedup.tok` | History scrubber: repeated blocks -> tombstones with hash id |
 
 Per-tool docs: [tokpack](tokpack.md) · [tokindex](tokindex.md) ·
 [tokdigest](tokdigest.md) · [tokpatch](tokpatch.md) ·
@@ -29,11 +32,12 @@ Per-tool docs: [tokpack](tokpack.md) · [tokindex](tokindex.md) ·
 [tokdiag](tokdiag.md) · [tokjanitor](tokjanitor.md) ·
 [tokloop](tokloop.md) · [tokweb](tokweb.md) ·
 [tokfmt](tokfmt.md) · [toklint](toklint.md) · [tokdeps](tokdeps.md) ·
-[tokbench](tokbench.md) · [tokdoc](tokdoc.md) · [toksemdiff](toksemdiff.md).
+[tokbench](tokbench.md) · [tokdoc](tokdoc.md) · [toksemdiff](toksemdiff.md) ·
+[tokjson](tokjson.md) · [tokpin](tokpin.md) · [tokdedup](tokdedup.md).
 
 **For other AIs:** an MCP server in [`mcp/`](mcp/README.md)
-exposes all sixteen tools plus `tok_compile`, `tok_run`, and
-`tok_reference` (19 tools) to any MCP-capable client (Claude
+exposes all nineteen tools plus `tok_compile`, `tok_run`, and
+`tok_reference` (22 tools) to any MCP-capable client (Claude
 Code, Cursor, …). Python stdlib only, zero install. AI readers:
 start with [FOR-AI.md](FOR-AI.md) (copy-paste token-saver hard
 rules), [llms.txt](llms.txt) / [AGENTS.md](AGENTS.md).
@@ -74,9 +78,9 @@ Needs `../tok-lang` beside this repo (override with `TOK_LANG=`),
 Python 3, and clang.
 
 ```sh
-./build.sh              # tokc.py compiles all sixteen
-./build.sh --selfhost   # self-hosted Tok compiler compiles all sixteen
-for t in tokpack tokindex tokdigest tokpatch tokproof tokbrief tokdiag tokjanitor tokloop tokweb tokfmt toklint tokdeps tokbench tokdoc toksemdiff; do ./$t --selftest; done
+./build.sh              # tokc.py compiles all nineteen
+./build.sh --selfhost   # self-hosted Tok compiler compiles all nineteen
+for t in tokpack tokindex tokdigest tokpatch tokproof tokbrief tokdiag tokjanitor tokloop tokweb tokfmt toklint tokdeps tokbench tokdoc toksemdiff tokjson tokpin tokdedup; do ./$t --selftest; done
 python3 tests/run_tests.py   # integration checks
 python3 mcp/tests/test_mcp.py  # MCP protocol checks
 ```
@@ -195,7 +199,7 @@ square outline, close = red ring O only (no X, no fill).
 
 ## Version
 
-Current version: **0.2.0** — family-wide semantic versioning by
+Current version: **0.3.0** — family-wide semantic versioning by
 stage/round (patch = fixes, minor = feature stage, major =
 breaking), recorded in `VERSION`; see `CHANGELOG.md` and the
 family changelog in tok-lang.

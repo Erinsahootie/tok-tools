@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Integration tests for the sixteen Tok AI tools.
+"""Integration tests for the nineteen Tok AI tools.
 
-Builds all sixteen with tokc.py into a temp dir, creates synthetic
+Builds all nineteen with tokc.py into a temp dir, creates synthetic
 fixtures, and asserts behaviour. Exit 0 iff all checks pass.
 """
 import os, subprocess, sys, tempfile, time, pathlib
@@ -31,7 +31,8 @@ with tempfile.TemporaryDirectory() as td:
          ("diag", "tokdiag"), ("janitor", "tokjanitor"),
          ("loop", "tokloop"), ("web", "tokweb"),
          ("fmt", "tokfmt"), ("lint", "toklint"), ("deps", "tokdeps"),
-         ("bench", "tokbench"), ("doc", "tokdoc"), ("semdiff", "toksemdiff")]:
+         ("bench", "tokbench"), ("doc", "tokdoc"), ("semdiff", "toksemdiff"),
+         ("json", "tokjson"), ("pin", "tokpin"), ("dedup", "tokdedup")]:
         r = run([sys.executable, str(TOK / "tokc.py"), str(ROOT / f"{t}.tok"),
                  "--target", "x86_64", "--elf", "-o", str(td / f"{out}.elf")])
         check(f"build-{out}", r.returncode == 0, r.stderr[-300:])
@@ -669,7 +670,7 @@ with tempfile.TemporaryDirectory() as td:
     r = run([bins["tokjanitor"], str(td / "nope")])
     check("janitor-missing-exit1", r.returncode == 1)
     r = run([bins["tokjanitor"], "--version"])
-    check("janitor-version", r.stdout.strip() == "tokjanitor 0.2.0", r.stdout)
+    check("janitor-version", r.stdout.strip() == "tokjanitor 0.3.0", r.stdout)
     r = run([bins["tokjanitor"], str(jan), "--budget", "200"])
     check("janitor-budget", r.returncode == 0 and len(r.stdout) < 1200,
           f"len={len(r.stdout)}")
@@ -727,7 +728,7 @@ with tempfile.TemporaryDirectory() as td:
     check("loop-reset-cmd", r.returncode == 0
           and "removed 1" in r.stdout, r.stdout)
     r = run([bins["tokloop"], "--version"])
-    check("loop-version", r.stdout.strip() == "tokloop 0.2.0", r.stdout)
+    check("loop-version", r.stdout.strip() == "tokloop 0.3.0", r.stdout)
 
     # --- tokweb ---
     html = ("<html><head><title>T</title><style>.x{color:red}</style>"
@@ -757,7 +758,7 @@ with tempfile.TemporaryDirectory() as td:
           and rep.get("saved_pct", 0) > 50
           and "# Hello" in rep.get("markdown", ""), r.stdout[:300])
     r = run([bins["tokweb"], "--version"])
-    check("web-version", r.stdout.strip() == "tokweb 0.2.0", r.stdout)
+    check("web-version", r.stdout.strip() == "tokweb 0.3.0", r.stdout)
 
     # --- tokproof budget guard ---
     r = run([bins["tokproof"], "--json", "--root", str(repo),
@@ -797,6 +798,31 @@ with tempfile.TemporaryDirectory() as td:
     check("doc-sig", "fn add" in r.stdout, r.stdout)
     r = run([bins["toksemdiff"], str(f1), str(f2)])
     check("semdiff-change", r.returncode == 1 and ("added" in r.stdout), r.stdout)
+
+    # --- tokjson / tokpin / tokdedup ---
+    import json as _j2
+    rows = [{"id": i, "kind": "row", "v": i * 2, "note": None} for i in range(50)]
+    r = run([bins["tokjson"]], inp=_j2.dumps(rows, indent=2))
+    check("json-columnar", r.returncode == 0 and "# cols:" in r.stdout
+          and 'kind="row"' in r.stdout, r.stdout[:300])
+    r2 = run([bins["tokjson"], "--expand"], inp=r.stdout)
+    check("json-roundtrip", r2.returncode == 0
+          and _j2.loads(r2.stdout) == rows, r2.stdout[:300])
+    r = run([bins["tokjson"]], inp="{bad")
+    check("json-invalid", r.returncode == 1 and r.stdout == "", r.stdout[:200])
+    prompt = "Current date: 2026-12-20 17:32:00\n" + "Static rule.\n" * 10
+    r = run([bins["tokpin"], "--check"], inp=prompt)
+    check("pin-check-exit1", r.returncode == 1, r.stdout[:300])
+    r = run([bins["tokpin"]], inp=prompt)
+    check("pin-reorder", r.returncode == 0 and r.stdout.startswith("Static rule")
+          and "tok-pin:volatile" in r.stdout, r.stdout[:300])
+    r2 = run([bins["tokpin"], "--check"], inp=r.stdout)
+    check("pin-check-ok", r2.returncode == 0, r2.stdout[:300])
+    blk = "repeated dump " + "x" * 200
+    r = run([bins["tokdedup"]], inp=blk + "\n\nunique\n\n" + blk + "\n")
+    check("dedup-tombstone", r.returncode == 0
+          and "duplicate of block 1" in r.stdout and r.stdout.count(blk) == 1,
+          r.stdout[:300])
 
 print(f"\n{checks - len(fails)}/{checks} checks passed")
 sys.exit(1 if fails else 0)

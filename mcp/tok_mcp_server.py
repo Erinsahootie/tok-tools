@@ -16,6 +16,9 @@ for the Tok language itself:
   tokjanitor    read-only disk/cache survey, tiny structured report
   tokloop       attempt ledger / loop breaker (STOP at 3 repeats)
   tokweb        webpage HTML -> clean markdown
+  tokjson       repetitive JSON -> columnar, --expand lossless
+  tokpin        volatile prompt lines last (prefix-cache guard)
+  tokdedup      duplicate transcript blocks -> tombstones
   tok_compile   Tok source -> RISC-V or x86-64 assembly
   tok_run       compile + run Tok source natively (x86-64)
   tok_reference slice of the Tok-for-AI book, on demand
@@ -116,7 +119,8 @@ def ensure_binaries():
                                        "tokpatch", "tokproof", "tokbrief",
                                        "tokdiag", "tokjanitor", "tokloop", "tokweb",
                                        "tokfmt", "toklint", "tokdeps",
-                                       "tokbench", "tokdoc", "toksemdiff")}
+                                       "tokbench", "tokdoc", "toksemdiff",
+                                       "tokjson", "tokpin", "tokdedup")}
     missing = [n for n, p in bins.items() if not (p.is_file() and os.access(p, os.X_OK))]
     if missing and not os.environ.get("TOK_MCP_NO_AUTOBUILD"):
         build = TOOLS_DIR / "build.sh"
@@ -520,6 +524,50 @@ def t_toksemdiff(a):
     bins=ensure_binaries(); fs=_files({"files":[a.get("old"),a.get("new")]})
     return tool_result_from_process(run_cmd([str(bins["toksemdiff"]),"--json"]+fs),"toksemdiff",ok_codes=(0,1))
 
+def _text_or_path(a, key, tool):
+    text, path = a.get(key), a.get("path")
+    if bool(text) == bool(path):
+        raise ToolError(f"give exactly one of {key} or path")
+    if path:
+        p = check_root(path)
+        if not p.is_file():
+            raise ToolError(f"path is not a file: {p}")
+        return None, str(p)
+    if not isinstance(text, str):
+        raise ToolError(f"{key} must be a string")
+    if len(text) > 4 * MAX_SOURCE_CHARS:
+        raise ToolError(f"{key} too large")
+    return text, None
+
+def t_tokjson(a):
+    bins = ensure_binaries()
+    text, path = _text_or_path(a, "json", "tokjson")
+    cmd = [str(bins["tokjson"])]
+    if a.get("expand"): cmd.append("--expand")
+    if path: cmd.append(path)
+    return tool_result_from_process(run_cmd(cmd, inp=text, timeout=60), "tokjson")
+
+def t_tokpin(a):
+    bins = ensure_binaries()
+    text, path = _text_or_path(a, "prompt", "tokpin")
+    cmd = [str(bins["tokpin"])]
+    if a.get("check"): cmd.append("--check")
+    if path: cmd.append(path)
+    return tool_result_from_process(run_cmd(cmd, inp=text, timeout=60), "tokpin", ok_codes=(0,1))
+
+def t_tokdedup(a):
+    bins = ensure_binaries()
+    text, path = _text_or_path(a, "text", "tokdedup")
+    cmd = [str(bins["tokdedup"])]
+    mn = a.get("min")
+    if mn is not None:
+        if not isinstance(mn, int) or isinstance(mn, bool) or mn < 0:
+            raise ToolError("min must be a non-negative integer")
+        cmd += ["--min", str(mn)]
+    if a.get("no_header"): cmd.append("--no-header")
+    if path: cmd.append(path)
+    return tool_result_from_process(run_cmd(cmd, inp=text, timeout=60), "tokdedup")
+
 
 def tokc_path():
     p = LANG_DIR / "tokc.py"
@@ -827,6 +875,9 @@ TOOLS = [
     {"name":"tokbench","description":"Benchmark a command N runs: min/median/max/mean ms + exit tally, JSON. WARNING executes command, trusted only.","inputSchema":{"type":"object","properties":{"command":{"type":"array","items":{"type":"string"}},"runs":{"type":"integer","minimum":1,"maximum":1000,"default":5}},"required":["command"]},"handler":t_tokbench},
     {"name":"tokdoc","description":"Extract signatures + doc comments from .tok files to markdown/llms with token estimate; read API without whole files.","inputSchema":{"type":"object","properties":{"files":{"type":"array","items":{"type":"string"}},"llms":{"type":"boolean","default":False}},"required":["files"]},"handler":t_tokdoc},
     {"name":"toksemdiff","description":"Semantic diff two files: added/removed/changed symbols + line/word/token deltas, JSON. Review without raw diff.","inputSchema":{"type":"object","properties":{"old":{"type":"string"},"new":{"type":"string"}},"required":["old","new"]},"handler":t_toksemdiff},
+    {"name":"tokjson","description":"Compact repetitive JSON: array-of-objects -> columnar header+rows, constant columns hoisted, null/missing distinguished; expand=true reverses losslessly. Use before reading API/MCP row payloads (77% saved on 100-row demo). Give json or path.","inputSchema":{"type":"object","properties":{"json":{"type":"string"},"path":{"type":"string"},"expand":{"type":"boolean","default":False}},"required":[]},"handler":t_tokjson},
+    {"name":"tokpin","description":"Prefix-cache guard for prompts: volatile lines (timestamps, session/request ids, UUIDs) moved after the static prefix so provider prompt caching hits. check=true reports volatile lines only (exit 1 = prefix broken, normal answer). Give prompt or path. Review reordering if a volatile line is an instruction header.","inputSchema":{"type":"object","properties":{"prompt":{"type":"string"},"path":{"type":"string"},"check":{"type":"boolean","default":False}},"required":[]},"handler":t_tokpin},
+    {"name":"tokdedup","description":"Scrub long transcripts: exact duplicate blocks (repeated file/tool dumps) replaced by hash tombstones, first kept. Lossy - retain original. min = minimum block chars to dedupe (default 80). Give text or path.","inputSchema":{"type":"object","properties":{"text":{"type":"string"},"path":{"type":"string"},"min":{"type":"integer","minimum":0},"no_header":{"type":"boolean","default":False}},"required":[]},"handler":t_tokdedup},
     {
         "name": "tok_compile",
         "description": ("Compile Tok source to source-annotated assembly (x86_64 or riscv). Call tok_reference first if you don't know Tok."),

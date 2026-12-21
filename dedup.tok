@@ -1,0 +1,360 @@
+// tokdedup — turn-history scrubber: exact duplicate blocks -> tombstones.
+// Long agent transcripts repeat whole blocks (file dumps, tool
+// outputs, instructions) turn after turn. tokdedup splits the input
+// into blocks separated by blank lines, keeps the first occurrence
+// of each block verbatim, and replaces every later exact duplicate
+// (at least --min chars, default 80) with a one-line tombstone:
+//   [tok-dedup: duplicate of block N, M chars, fnv1a=xxxxxxxx]
+// Equality is exact byte comparison; the FNV-1a hash is only the
+// tombstone id, never the equality test. Lossy: keep the original
+// transcript elsewhere; see tokdedup.md.
+// Usage: tokdedup [FILE|-] [--min N] [--no-header]  (stdin if no FILE)
+//        tokdedup --selftest | --version | --help
+extern fn read(fd:i32, ptr:i64, n:i64) -> i64 !io
+
+g_out := alloc(u8, 16)
+g_out_len := 0
+g_blocks := 0
+g_dupes := 0
+g_raw_tokens := 0
+g_out_tokens := 0
+g_overflow := false
+g_header := true
+g_min := 80
+// block table: offset/length into the input, FNV-1a hash, and
+// 1-based index of the first identical block (0 = keep verbatim)
+g_b_off := alloc(i64, 1000000)
+g_b_len := alloc(i64, 1000000)
+g_b_hash := alloc(i64, 1000000)
+g_b_first := alloc(i64, 1000000)
+
+fn eq(a:[]u8, b:[]u8) -> bool {
+  if len(a) != len(b) { ret false }
+  for i in 0..len(a) { if a[i] != b[i] { ret false } }
+  ret true
+}
+fn starts(s:[]u8, p:[]u8) -> bool {
+  if len(s) < len(p) { ret false }
+  for i in 0..len(p) { if s[i] != p[i] { ret false } }
+  ret true
+}
+fn is_alnum(c:u8) -> bool {
+  ret (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+      (c >= '0' && c <= '9') || c == '_'
+}
+// lexical token estimate, same family as tokweb/tokpack:
+// alnum runs count 1, each punctuation byte counts 1, space free
+fn token_est(s:[]u8) -> i64 {
+  n := 0
+  i := 0
+  for i < len(s) {
+    c := s[i]
+    if is_alnum(c) {
+      n += 1
+      for i < len(s) && is_alnum(s[i]) { i += 1 }
+    } else if c == 32 || c == 9 || c == 10 || c == 13 {
+      i += 1
+    } else {
+      n += 1
+      i += 1
+    }
+  }
+  ret n
+}
+fn fnv1a(s:[]u8) -> i64 {
+  h := 2166136261
+  for c in s {
+    h = ((h ^ i64(c)) * 16777619) & 4294967295
+  }
+  ret h
+}
+fn out_c(c:u8) {
+  if g_out_len < len(g_out) { g_out[g_out_len] = c; g_out_len += 1 }
+}
+fn out_s(s:[]u8) { for c in s { out_c(c) } }
+fn out_i64(n:i64) {
+  v := n
+  if v < 0 { out_c('-'); v = 0 - v }
+  if v == 0 { out_c('0'); ret; }
+  buf := alloc(u8, 32)
+  k := 0
+  for v > 0 {
+    buf[k] = u8(48 + v % 10)
+    k += 1
+    v = v / 10
+  }
+  for k > 0 { k -= 1; out_c(buf[k]) }
+}
+fn out_hex8(h:i64) {
+  digits := "0123456789abcdef"
+  for i in 0..8 {
+    out_c(digits[(h >> (28 - 4 * i)) & 15])
+  }
+}
+fn digits_of(n:i64) -> i64 {
+  v := n
+  d := 1
+  for v >= 10 { v = v / 10; d += 1 }
+  ret d
+}
+// exact tombstone length, so the output buffer is sized once
+fn tomb_len(first:i64, m:i64) -> i64 {
+  ret len("[tok-dedup: duplicate of block ") + digits_of(first) +
+      len(", ") + digits_of(m) + len(" chars, fnv1a=") + 8 + 1
+}
+fn out_tombstone(first:i64, m:i64, h:i64) {
+  out_s("[tok-dedup: duplicate of block ")
+  out_i64(first)
+  out_s(", ")
+  out_i64(m)
+  out_s(" chars, fnv1a=")
+  out_hex8(h)
+  out_c(']')
+}
+fn is_blank(s:[]u8, a:i64, b:i64) -> bool {
+  for i in a..b {
+    if s[i] != 32 && s[i] != 9 && s[i] != 13 { ret false }
+  }
+  ret true
+}
+fn record_block(off:i64, blen:i64) {
+  if g_blocks >= len(g_b_off) { g_overflow = true; ret; }
+  g_b_off[g_blocks] = off
+  g_b_len[g_blocks] = blen
+  g_blocks += 1
+}
+// Build the scrubbed body into g_out; sets g_blocks/g_dupes and
+// the raw/out token estimates. Header is printed by main.
+fn dedup(s:[]u8, min:i64) {
+  g_blocks = 0
+  g_dupes = 0
+  g_overflow = false
+  // pass 1: split into blocks on blank lines, block text exact
+  // (internal newlines kept; separator blank lines normalised)
+  in_block := false
+  bstart := 0
+  bend := 0
+  i := 0
+  for i <= len(s) {
+    line_start := i
+    for i < len(s) && s[i] != 10 { i += 1 }
+    line_end := i
+    i += 1
+    if is_blank(s, line_start, line_end) {
+      if in_block {
+        record_block(bstart, bend - bstart)
+        in_block = false
+      }
+    } else {
+      if !in_block { bstart = line_start; in_block = true }
+      bend = line_end
+    }
+    if line_end >= len(s) { break }
+  }
+  if in_block { record_block(bstart, bend - bstart) }
+  // pass 2: hash each block, find first exact duplicate.
+  // Length + hash are only a pre-filter; equality is byte-exact.
+  for b in 0..g_blocks {
+    g_b_hash[b] = fnv1a(sub(s, g_b_off[b], g_b_off[b] + g_b_len[b]))
+    g_b_first[b] = 0
+    if g_b_len[b] >= min {
+      for j in 0..b {
+        if g_b_len[j] == g_b_len[b] && g_b_hash[j] == g_b_hash[b] &&
+           eq(sub(s, g_b_off[j], g_b_off[j] + g_b_len[j]),
+              sub(s, g_b_off[b], g_b_off[b] + g_b_len[b])) {
+          g_b_first[b] = j + 1
+          g_dupes += 1
+          break
+        }
+      }
+    }
+  }
+  // pass 3: emit, blocks separated by one blank line
+  total := 0
+  for b in 0..g_blocks {
+    if b > 0 { total += 2 }
+    if g_b_first[b] > 0 {
+      total += tomb_len(g_b_first[b], g_b_len[b])
+    } else {
+      total += g_b_len[b]
+    }
+  }
+  if g_blocks > 0 { total += 1 }
+  g_out = alloc(u8, total + 16)
+  g_out_len = 0
+  for b in 0..g_blocks {
+    if b > 0 { out_s("\n\n") }
+    if g_b_first[b] > 0 {
+      out_tombstone(g_b_first[b], g_b_len[b], g_b_hash[b])
+    } else {
+      out_s(sub(s, g_b_off[b], g_b_off[b] + g_b_len[b]))
+    }
+  }
+  if g_blocks > 0 { out_c(10) }
+  g_raw_tokens = token_est(s)
+  g_out_tokens = token_est(sub(g_out, 0, g_out_len))
+}
+fn count_occ(s:[]u8, needle:[]u8) -> i64 {
+  if len(needle) == 0 || len(needle) > len(s) { ret 0 }
+  n := 0
+  for i in 0..len(s) - len(needle) + 1 {
+    if eq(sub(s, i, i + len(needle)), needle) { n += 1 }
+  }
+  ret n
+}
+fn parse_uint(s:[]u8) -> i64 {
+  if len(s) == 0 { ret 0 - 1 }
+  n := 0
+  for c in s {
+    if c < '0' || c > '9' { ret 0 - 1 }
+    n = n * 10 + i64(c - '0')
+    if n > 1000000000 { ret 0 - 1 }
+  }
+  ret n
+}
+fn selftest() -> i64 !io {
+  fails := 0
+  big := "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november"
+  if len(big) < 80 { fails += 1 }
+  if fnv1a("") != 2166136261 { fails += 1 }
+  if fnv1a("a") != 3826002220 { fails += 1 }
+  // duplicate replaced, first kept verbatim exactly once, stats
+  dedup("alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november\n\nshort middle block\n\nalpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november\n", 80)
+  body := sub(g_out, 0, g_out_len)
+  if g_blocks != 3 { fails += 1 }
+  if g_dupes != 1 { fails += 1 }
+  if count_occ(body, big) != 1 { fails += 1 }
+  if count_occ(body, "[tok-dedup: duplicate of block 1, ") != 1 {
+    fails += 1
+  }
+  if count_occ(body, " chars, fnv1a=") != 1 { fails += 1 }
+  if count_occ(body, "short middle block") != 1 { fails += 1 }
+  if g_out_len >= len(big) * 2 { fails += 1 }
+  // token stats: a token-dense block repeated saves tokens
+  // (an 86-char prose block is only ~14 tokens, less than a
+  // tombstone, so stats are checked where saving is real)
+  dedup("x=1; y=2; z=3; a=4; b=5; c=6; d=7; e=8; f=9; g=0; h=1; i=2; j=3; k=4; l=5; m=6; n=7;\n\nx=1; y=2; z=3; a=4; b=5; c=6; d=7; e=8; f=9; g=0; h=1; i=2; j=3; k=4; l=5; m=6; n=7;\n", 80)
+  if g_dupes != 1 { fails += 1 }
+  if g_raw_tokens <= g_out_tokens { fails += 1 }
+  // short repeats below --min are kept
+  dedup("hi there\n\nhi there\n", 80)
+  if g_blocks != 2 || g_dupes != 0 { fails += 1 }
+  if count_occ(sub(g_out, 0, g_out_len), "hi there") != 2 {
+    fails += 1
+  }
+  // near-duplicate (one char different) is kept
+  dedup("alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november\n\nalpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike novembex\n", 80)
+  if g_blocks != 2 || g_dupes != 0 { fails += 1 }
+  // --min boundary: len == min dedupes, len == min-1 does not
+  dedup("0123456789\n\n0123456789\n", 10)
+  if g_dupes != 1 { fails += 1 }
+  dedup("0123456789\n\n0123456789\n", 11)
+  if g_dupes != 0 { fails += 1 }
+  // third copy points at the first block, not the second
+  dedup("alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november\n\nalpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november\n\nalpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november\n", 80)
+  if g_dupes != 2 { fails += 1 }
+  if count_occ(sub(g_out, 0, g_out_len),
+               "duplicate of block 1,") != 2 { fails += 1 }
+  // empty input
+  dedup("", 80)
+  if g_blocks != 0 || g_dupes != 0 || g_out_len != 0 { fails += 1 }
+  if fails == 0 {
+    print("selftest: all passed\n")
+    ret 0
+  }
+  eprint("selftest: failures\n")
+  ret 1
+}
+fn usage() -> i64 !io {
+  eprint("usage: tokdedup [FILE|-] [--min N] [--no-header]  (stdin if no FILE)\n")
+  eprint("       tokdedup --selftest | --version | --help\n")
+  ret 2
+}
+fn help() -> i64 !io {
+  print("tokdedup — replace later exact-duplicate blocks in a transcript\n")
+  print("with one-line tombstones; first occurrence kept verbatim.\n")
+  print("usage: tokdedup [FILE|-] [--min N] [--no-header]  (stdin if no FILE)\n")
+  print("       tokdedup --selftest | --version | --help\n")
+  print("  --min N      only dedupe blocks of at least N chars (default 80)\n")
+  print("  --no-header  omit the '# tok-dedup blocks=...' stats header line\n")
+  ret 0
+}
+fn main() -> i64 !io {
+  path := ""
+  have_input := false
+  i := 1
+  for i < nargs() {
+    a := arg(i)
+    if eq(a, "--version") { print("tokdedup 0.3.0\n"); ret 0 }
+    else if eq(a, "--selftest") { ret selftest() }
+    else if eq(a, "--help") || eq(a, "-h") { ret help() }
+    else if eq(a, "--no-header") { g_header = false }
+    else if eq(a, "--min") {
+      i += 1
+      if i >= nargs() { ret usage() }
+      g_min = parse_uint(arg(i))
+      if g_min < 0 { ret usage() }
+    }
+    else if starts(a, "--min=") {
+      g_min = parse_uint(sub(a, 6, len(a)))
+      if g_min < 0 { ret usage() }
+    }
+    else if eq(a, "-") {
+      if have_input { ret usage() }
+      have_input = true
+    }
+    else if len(a) > 1 && a[0] == '-' { ret usage() }
+    else {
+      if have_input { ret usage() }
+      path = a
+      have_input = true
+    }
+    i += 1
+  }
+  data := ""
+  if len(path) > 0 {
+    r := tryreadfile(path)
+    match r {
+      Ok(text) => { data = text }
+      Err(code) => {
+        eprint("tokdedup: cannot read file\n")
+        ret 1
+      }
+    }
+  } else {
+    buf := alloc(u8, 16777216)
+    n := 0
+    for true {
+      got := read(0, addr(buf) + n, len(buf) - n)
+      if got <= 0 { break }
+      n += got
+      if n >= len(buf) { break }
+    }
+    data = sub(buf, 0, n)
+  }
+  dedup(data, g_min)
+  if g_overflow {
+    eprint("tokdedup: too many blocks (limit 1000000)\n")
+    ret 1
+  }
+  if g_header {
+    saved := 0
+    if g_raw_tokens > 0 {
+      saved = (g_raw_tokens - g_out_tokens) * 100 / g_raw_tokens
+    }
+    print("# tok-dedup blocks=")
+    print(g_blocks)
+    print(" dupes=")
+    print(g_dupes)
+    print(" raw_tokens~=")
+    print(g_raw_tokens)
+    print(" out_tokens~=")
+    print(g_out_tokens)
+    print(" saved~")
+    print(saved)
+    print("%\n")
+    if g_out_len > 0 { print("\n") }
+  }
+  print(sub(g_out, 0, g_out_len))
+  ret 0
+}
