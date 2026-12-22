@@ -3,9 +3,31 @@
 Family versioning: semver by stage/round (patch = small
 bugfixes, minor = bigger features, major = breaking),
 recorded in `VERSION`. tok-tools carries its own stage
-number (0.4.0, ahead of the 0.3.0 family bump of
+number (0.4.1, ahead of the 0.3.0 family bump of
 2026-12-21) and is never downgraded to match. Full family
 changelog: tok-lang `CHANGELOG.md`.
+
+## 0.4.1 — 2026-12-22
+
+- MCP descriptions distinct use-when-X-not-Y (Erin rule):
+  confusable pairs name the sibling to use instead
+  (tokdigest/tokdiag, tokproof/tokbench, tokbrief/tokdoc,
+  tokloop/tokstate, tokindex/tokgrep, tokskel/tokslice/
+  tokread/tokpack, tok_compile/tok_run, …); fixed tokdiag
+  claiming text-or-path when its schema is path-only.
+  tools/list 9,390 -> 9,340 chars (tokcount est ~2,962 ->
+  ~2,953 tokens, resent every call), longest description
+  80 -> 71 chars. Guard tests cap descriptions at 80 chars,
+  require uniqueness and the sibling names.
+- MCP integration tests for the six tools that had none
+  (tokfmt stdout/check/bad-mode/missing-file, toklint
+  findings/clean, tokdeps edges/cycle, tokbench, tokdoc
+  markdown/llms, toksemdiff added/identical) plus nested
+  slices through tok_run and tok_reference: 95/95 checks.
+- Clubhouse savings honest-credit cap in
+  `clubhouse_report.py` (raw credit capped, `capped`
+  flagged, tests in `tests/test_clubhouse_report.py`);
+  FOR-AI wrapper-reporting rule updated.
 
 ## 0.4.0 — 2026-12-20
 - Six new tools (25 total, MCP 28), Claude-pitched, all Tok:

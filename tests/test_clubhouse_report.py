@@ -70,7 +70,7 @@ check("savings shape", path == "/savings" and auth == "Bearer test-token"
       and body["tool"] == "tokpack" and body["rawTokens"] == 30864
       and body["outTokens"] == 586 and body["estimated"] is True)
 check("counts/labels only, no agent claim", set(body) <=
-      {"tool", "task", "rawTokens", "outTokens", "estimated", "room"})
+      {"tool", "task", "rawTokens", "outTokens", "estimated", "capped", "room"})
 
 # 404 -> room message fallback in tokreport format
 SAVINGS_404[0] = True
@@ -100,7 +100,7 @@ hpayload = json.loads(argv[2])
 check("helper argv shape", argv[0] == "post" and argv[1] == "/savings"
       and hpayload == {"tool": "tokpack", "task": "helper task",
                        "rawTokens": 20000, "outTokens": 500,
-                       "estimated": True})
+                       "estimated": True, "capped": False})
 check("helper opt-out", cr.report(
     "tokpack", raw_chars=80000, out_chars=1,
     env=dict(HENV, TOK_CLUBHOUSE_REPORT="0")) is False
@@ -135,6 +135,20 @@ r2 = subprocess.run([sys.executable, str(ROOT / "tokrun.py"),
 check("tokrun offline still ok", r2.returncode == 0
       and "unique boom" in r2.stdout)
 log.unlink()
+
+# honest cap: whole-repo raw credits at most CREDIT_CAP_TOKENS
+rec = cr.savings_record("tokpack", "whole repo", raw_chars=200_000_000,
+                        out_chars=4000)
+check("cap raw tokens", rec["raw_tokens"] == cr.CREDIT_CAP_TOKENS
+      and rec["capped"] is True
+      and rec["saved_tokens"] == cr.CREDIT_CAP_TOKENS - 1000)
+check("cap message noted", "(capped)" in cr.message_line(rec))
+check("under cap untouched", cr.savings_record(
+    "tokpack", "small", raw_chars=40000, out_chars=400)["capped"] is False)
+import tempfile
+with tempfile.TemporaryDirectory() as td:
+    Path(td, "big.bin").write_bytes(b"x" * 2_000_000)
+    check("raw_chars stops at cap", cr.raw_chars_for_paths([td]) == 800_000)
 
 print("FAILURES:", fails or "none")
 sys.exit(1 if fails else 0)

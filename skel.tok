@@ -1281,7 +1281,7 @@ fn main() -> i64 !io {
   i := 1
   for i < nargs() {
     a := arg(i)
-    if eq(a, "--version") { print("tokskel 0.4.0\n"); ret 0 }
+    if eq(a, "--version") { print("tokskel 0.4.1\n"); ret 0 }
     else if eq(a, "--selftest") { ret selftest() }
     else if eq(a, "--help") || eq(a, "-h") { ret help() }
     else if eq(a, "--no-header") { g_header = false }

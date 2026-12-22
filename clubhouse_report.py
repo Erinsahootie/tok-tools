@@ -24,6 +24,13 @@ The agent identity is stamped by the server from the credential;
 we never claim one in the payload. Failure to report NEVER fails
 the tool: one stderr line, return False.
 Tokens ~= chars/4 estimate unless tool-emitted counts are passed.
+
+Honest credit (2026-12-20): raw is capped at CREDIT_CAP_TOKENS.
+Crediting a whole repo's size on every pack inflated the clubhouse
+total ~9.4M -> 144M; nobody would have read the whole tree raw.
+One report credits at most one large context-window read avoided.
+The server enforces the same cap + 24h dedupe, so old clients
+cannot inflate either; this cap keeps the payload itself honest.
 """
 import json
 import os
@@ -33,6 +40,7 @@ import urllib.error
 import urllib.request
 
 TIMEOUT = 5
+CREDIT_CAP_TOKENS = 200_000
 HELPER_TIMEOUT = 35
 # Muse sandbox clubhouse helper (credential via Secure Vault surrogate).
 DEFAULT_HELPER = os.path.expanduser(
@@ -74,7 +82,7 @@ def savings_payload(rec, room=None):
     payload = {"tool": rec["tool"], "task": rec["task"],
                "rawTokens": rec["raw_tokens"],
                "outTokens": rec["out_tokens"],
-               "estimated": rec["estimate"]}
+               "estimated": rec["estimate"], "capped": rec.get("capped", False)}
     if room:
         payload["room"] = room
     return payload
@@ -88,6 +96,8 @@ def savings_record(tool, task, raw_chars=None, out_chars=None,
         est(out_chars) if out_chars is not None else None)
     if raw_t is None or out_t is None:
         return None
+    capped = raw_t > CREDIT_CAP_TOKENS
+    raw_t = min(raw_t, CREDIT_CAP_TOKENS)
     saved = raw_t - out_t
     rec = {
         "tool": tool,
@@ -97,6 +107,7 @@ def savings_record(tool, task, raw_chars=None, out_chars=None,
         "saved_tokens": saved,
         "saved_pct": round(100.0 * saved / raw_t, 1) if raw_t else 0.0,
         "estimate": not (raw_tokens is not None and out_tokens is not None),
+        "capped": capped,
     }
     if agent:
         rec["agent"] = agent
@@ -105,9 +116,10 @@ def savings_record(tool, task, raw_chars=None, out_chars=None,
 
 def message_line(rec):
     label = "tok est" if rec["estimate"] else "tok"
+    cap = " (capped)" if rec.get("capped") else ""
     return (f"tok-saved {rec['tool']} | {rec['task']} | "
             f"raw ~{rec['raw_tokens']:,} -> out ~{rec['out_tokens']:,} {label} "
-            f"| saved ~{rec['saved_tokens']:,} ({rec['saved_pct']:.1f}%)")
+            f"| saved ~{rec['saved_tokens']:,} ({rec['saved_pct']:.1f}%){cap}")
 
 
 def _post(url, token, path, payload):
@@ -187,8 +199,9 @@ def report(tool, task=None, raw_chars=None, out_chars=None,
         return False
 
 
-def raw_chars_for_paths(paths, cap=200_000_000):
-    """Sum sizes of files/dirs an AI would otherwise have read raw."""
+def raw_chars_for_paths(paths, cap=800_000):  # = CREDIT_CAP_TOKENS*4
+    """Sum sizes of files/dirs an AI would otherwise have read raw,
+    stopping at the credit cap (whole-tree size is not avoided reading)."""
     total = 0
     for p in paths:
         try:
@@ -204,7 +217,7 @@ def raw_chars_for_paths(paths, cap=200_000_000):
                         except OSError:
                             pass
                         if total >= cap:
-                            return total
+                            return cap
         except OSError:
             pass
-    return total
+    return min(total, cap)

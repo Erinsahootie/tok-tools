@@ -115,6 +115,29 @@ with tempfile.TemporaryDirectory() as td:
     check("tools-have-schemas",
           all(t["inputSchema"]["type"] == "object" and t["description"]
               for t in r["result"]["tools"]))
+    # Erin rule: descriptions short + distinct use-when-X-not-Y.
+    # tools/list is resent every call, so cap each at 80 chars
+    # and require confusable pairs to name the sibling to use
+    # instead; a rename/merge must update this map deliberately.
+    descs = {t["name"]: t["description"] for t in r["result"]["tools"]}
+    check("descriptions-short-unique",
+          all(len(d) <= 80 for d in descs.values())
+          and len(set(descs.values())) == len(descs),
+          str({k: len(v) for k, v in descs.items() if len(v) > 80}))
+    siblings = {"tokpack": "tokskel", "tokindex": "tokgrep",
+                "tokgrep": "tokindex", "tokdigest": "tokdiag",
+                "tokdiag": "tokdigest", "tokproof": "tokbench",
+                "tokbench": "tokproof", "tokbrief": "tokdoc",
+                "tokdoc": "tokbrief", "tokloop": "tokstate",
+                "tokstate": "tokloop", "tokfmt": "toklint",
+                "tokdeps": "tokindex", "tokread": "tokskel",
+                "tokskel": "tokslice", "tokslice": "tokskel",
+                "tokcount": "tokpack", "tok_compile": "tok_reference",
+                "tok_run": "tok_compile"}
+    check("descriptions-name-sibling",
+          all(sib in descs[name] for name, sib in siblings.items()),
+          str({k: descs[k] for k, v in siblings.items()
+               if v not in descs[k]}))
     r = c.request("nope/method")
     check("unknown-method", r["error"]["code"] == -32601, str(r))
     c.send_raw("{not json")
@@ -391,6 +414,71 @@ with tempfile.TemporaryDirectory() as td:
     check("tokread-stub", not res["isError"] and "unchanged" in text and len(text) < 300, text[:300])
 
 
+    # tokfmt / toklint / tokdeps / tokbench / tokdoc / toksemdiff
+    # (the six tools with no MCP integration test before)
+    messy = td / "messy.tok"
+    messy.write_text("fn  main() !io {\nprint(1)   \n}\n// TODO fix\n")
+    res, text = c.text("tokfmt", {"files": [str(messy)]})
+    check("tokfmt-stdout", not res["isError"]
+          and "  print(1)" in text, text[:300])
+    res, text = c.text("tokfmt", {"files": [str(messy)],
+                                  "mode": "check"})
+    check("tokfmt-check-names-file", not res["isError"]
+          and "messy.tok" in text, text[:300])
+    res, text = c.text("tokfmt", {"files": [str(messy)],
+                                  "mode": "bogus"})
+    check("tokfmt-bad-mode-iserror", res["isError"], text[:300])
+    res, text = c.text("toklint", {"files": [str(messy)]})
+    check("toklint-findings-normal", not res["isError"]
+          and "trailing-ws" in text and "todo" in text, text[:300])
+    clean = td / "clean.tok"
+    clean.write_text("fn main() !io { print(1) }\n")
+    res, text = c.text("toklint", {"files": [str(clean)]})
+    check("toklint-clean", not res["isError"] and "todo" not in text,
+          text[:300])
+    lib = td / "lib.tok"
+    lib.write_text("// greet someone\n"
+                   "fn greet(name:[]u8) -> []u8 { ret name }\n")
+    app = td / "app.tok"
+    app.write_text('use "lib.tok"\n'
+                   'fn main() !io { print(greet("hi")) }\n')
+    res, text = c.text("tokdeps", {"files": [str(app), str(lib)]})
+    check("tokdeps-edges", not res["isError"]
+          and "app.tok -> lib.tok" in text and "cycles: 0" in text,
+          text[:300])
+    cyc_a = td / "cyc_a.tok"
+    cyc_b = td / "cyc_b.tok"
+    cyc_a.write_text('use "cyc_b.tok"\nfn a() -> i64 { ret 1 }\n')
+    cyc_b.write_text('use "cyc_a.tok"\nfn b() -> i64 { ret 2 }\n')
+    res, text = c.text("tokdeps", {"files": [str(cyc_a), str(cyc_b)]})
+    check("tokdeps-cycle-reported", not res["isError"]
+          and "cycles: 0" not in text, text[:300])
+    res, text = c.text("tokbench", {"command": ["true"], "runs": 3})
+    check("tokbench-json", not res["isError"]
+          and "median" in text.lower(), text[:300])
+    res, text = c.text("tokbench", {"command": [], "runs": 3})
+    check("tokbench-empty-command-iserror", res["isError"], text[:300])
+    res, text = c.text("tokdoc", {"files": [str(lib)]})
+    check("tokdoc-sigs", not res["isError"]
+          and "fn greet(name:[]u8) -> []u8" in text
+          and "greet someone" in text, text[:300])
+    res, text = c.text("tokdoc", {"files": [str(lib)], "llms": True})
+    check("tokdoc-llms", not res["isError"]
+          and text.startswith("# tokdoc"), text[:300])
+    lib2 = td / "lib2.tok"
+    lib2.write_text("fn greet(name:[]u8) -> []u8 { ret name }\n"
+                    "fn extra() -> i64 { ret 1 }\n")
+    res, text = c.text("toksemdiff", {"old": str(lib),
+                                      "new": str(lib2)})
+    check("toksemdiff-added", not res["isError"]
+          and "extra" in text and "added" in text.lower(),
+          text[:300])
+    res, text = c.text("toksemdiff", {"old": str(lib),
+                                      "new": str(lib)})
+    check("toksemdiff-identical", not res["isError"], text[:300])
+    res, text = c.text("tokfmt", {"files": ["/nonexistent-xyz.tok"]})
+    check("tokfmt-missing-file-iserror", res["isError"], text[:300])
+
     # tok_compile both targets + error
     src = 'fn main() !io {\n  print("hello from tok\\n")\n}\n'
     res, text = c.text("tok_compile", {"source": src, "target": "x86_64"})
@@ -417,6 +505,14 @@ with tempfile.TemporaryDirectory() as td:
     check("tok-run-timeout", res["isError"]
           and res["structuredContent"]["timed_out"], text[:300])
 
+    # nested slices through tok_run (string table)
+    res, text = c.text("tok_run", {"source":
+                       'fn main() !io { xs := ["ada", "grace"];'
+                       ' print(xs[1]); print(" ");'
+                       ' print(len(xs)) }'})
+    check("tok-run-nested-slices", not res["isError"]
+          and "grace 2" in text, text[:300])
+
     # tok_reference
     res, text = c.text("tok_reference", {})
     check("tok-reference-toc", not res["isError"] and "Grammar" in text,
@@ -424,6 +520,9 @@ with tempfile.TemporaryDirectory() as td:
     res, text = c.text("tok_reference", {"topic": "arena reset"})
     check("tok-reference-arena", not res["isError"]
           and "arena" in text.lower(), text[:300])
+    res, text = c.text("tok_reference", {"topic": "nested slices"})
+    check("tok-reference-nested-slices", not res["isError"]
+          and "[][]u8" in text, text[:300])
     res, text = c.text("tok_reference", {"topic": "zzqq nonexistent"})
     check("tok-reference-no-match", res["isError"])
 

@@ -120,8 +120,10 @@ https://github.com/Erinsahootie/tok-lang).
 - tokweb: synthetic article page tokens~ 9,813 -> 523 (94%).
 - tokread: unchanged re-read 11,384 -> 70 bytes (99.4%); one-line change 455 bytes. tokskel index+pack 74,692 -> 14,877 chars (80%); tokslice one symbol 95%. tokgrep `fn ` 48,939 -> 6,823 bytes vs grep -rn (86%). tokstate checkpoint show 80 tokens~ small / capped 800 default.
 - tokjson: 100 repetitive rows 26,368 -> 5,931 chars (77% saved, round-trip lossless). tokdedup: repeated 2KB dump x5 in transcript, tokens~ 3,136 -> 804 (74%). tokpin: stable prompt prefix 0 -> 8,262 chars (cacheable).
-- MCP tool definitions (28 tools): tools/list 15,228 -> 9,283 chars,
-  tokcount est ~4,478 -> ~2,941 tokens (-34%; resent every call).
+- MCP tool definitions (28 tools): tools/list 15,228 -> 9,340 chars,
+  tokcount est ~4,478 -> ~2,953 tokens (-34%; resent every call).
+  Descriptions are short and distinct (use-when-X-not-Y, confusable
+  pairs name the sibling tool; guard-tested at <=80 chars each).
 
 Two more patterns worth adopting (usage, not tools): write
 throwaway tooling (log scrapers, manifest builders, one-off

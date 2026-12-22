@@ -489,7 +489,7 @@ fn build_hdr(kind:i64) {
   w_begin(g_hdr)
   saved := 0
   if g_raw > 0 { saved = (g_raw - g_guess) * 100 / g_raw }
-  w_s("# tokjson 0.4.0 ")
+  w_s("# tokjson 0.4.1 ")
   if kind == 0 {
     w_s("rows=")
     w_int(g_rows)
@@ -803,7 +803,7 @@ fn main() -> i64 !io {
   i := 1
   for i < nargs() {
     a := arg(i)
-    if eq(a, "--version") { print("tokjson 0.4.0\n"); ret 0 }
+    if eq(a, "--version") { print("tokjson 0.4.1\n"); ret 0 }
     else if eq(a, "--selftest") { ret selftest() }
     else if eq(a, "--help") || eq(a, "-h") {
       print("usage: tokjson [FILE|-] [--expand]  (stdin if no FILE)\n")

@@ -522,7 +522,7 @@ fn selftest() -> i64 !io {
 fn main() -> i64 !io {
   if nargs() < 2 { ret usage() }
   action := arg(1)
-  if eq(action, "--version") { print("tokloop 0.4.0\n"); ret 0 }
+  if eq(action, "--version") { print("tokloop 0.4.1\n"); ret 0 }
   if eq(action, "--selftest") { ret selftest() }
   if eq(action, "--help") || eq(action, "-h") { ret usage() }
   if !eq(action, "record") && !eq(action, "check") &&
