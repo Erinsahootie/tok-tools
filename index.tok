@@ -667,7 +667,7 @@ fn usage() !io {
   eprint("       tokindex --selftest | --help | --version\n")
 }
 fn main() -> i64 !io {
-  if nargs() >= 2 && eq(arg(1), "--version") { print("tokindex 0.4.1\n"); ret 0 }
+  if nargs() >= 2 && eq(arg(1), "--version") { print("tokindex 0.4.2\n"); ret 0 }
   if nargs() >= 2 && eq(arg(1), "--help") { usage(); ret 0 }
   if nargs() >= 2 && eq(arg(1), "--selftest") {
     fails := selftest_core()

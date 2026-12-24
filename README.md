@@ -207,8 +207,12 @@ square outline, close = red ring O only (no X, no fill).
 
 ## Version
 
-Current version: **0.4.1** (own stage number, ahead of the
+Current version: **0.4.2** (own stage number, ahead of the
 0.3.0 Tok family bump) — semantic versioning by stage/round
 (patch = small bugfixes, minor = bigger features, major =
 breaking), recorded in `VERSION`; see `CHANGELOG.md` and the
 family changelog in tok-lang.
+
+## Licence
+
+GPL-3.0-or-later (see LICENSE). Dependencies keep their own licences.

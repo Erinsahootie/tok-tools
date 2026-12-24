@@ -672,7 +672,7 @@ with tempfile.TemporaryDirectory() as td:
     r = run([bins["tokjanitor"], str(td / "nope")])
     check("janitor-missing-exit1", r.returncode == 1)
     r = run([bins["tokjanitor"], "--version"])
-    check("janitor-version", r.stdout.strip() == "tokjanitor 0.4.1", r.stdout)
+    check("janitor-version", r.stdout.strip() == "tokjanitor 0.4.2", r.stdout)
     r = run([bins["tokjanitor"], str(jan), "--budget", "200"])
     check("janitor-budget", r.returncode == 0 and len(r.stdout) < 1200,
           f"len={len(r.stdout)}")
@@ -730,7 +730,7 @@ with tempfile.TemporaryDirectory() as td:
     check("loop-reset-cmd", r.returncode == 0
           and "removed 1" in r.stdout, r.stdout)
     r = run([bins["tokloop"], "--version"])
-    check("loop-version", r.stdout.strip() == "tokloop 0.4.1", r.stdout)
+    check("loop-version", r.stdout.strip() == "tokloop 0.4.2", r.stdout)
 
     # --- tokweb ---
     html = ("<html><head><title>T</title><style>.x{color:red}</style>"
@@ -760,7 +760,7 @@ with tempfile.TemporaryDirectory() as td:
           and rep.get("saved_pct", 0) > 50
           and "# Hello" in rep.get("markdown", ""), r.stdout[:300])
     r = run([bins["tokweb"], "--version"])
-    check("web-version", r.stdout.strip() == "tokweb 0.4.1", r.stdout)
+    check("web-version", r.stdout.strip() == "tokweb 0.4.2", r.stdout)
 
     # --- tokproof budget guard ---
     r = run([bins["tokproof"], "--json", "--root", str(repo),

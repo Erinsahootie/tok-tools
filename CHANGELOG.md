@@ -7,6 +7,10 @@ number (0.4.1, ahead of the 0.3.0 family bump of
 2026-12-21) and is never downgraded to match. Full family
 changelog: tok-lang `CHANGELOG.md`.
 
+## 0.4.2 — 2026-12-23
+
+- Licence changed to GPL-3.0-or-later (Erin: keeping stuff open over maximum adoption). See LICENSE.
+
 ## 0.4.1 — 2026-12-22
 
 - MCP descriptions distinct use-when-X-not-Y (Erin rule):

@@ -727,7 +727,7 @@ fn main() -> i64 !io {
     if !literal && eq(a, "--") {
       literal = true
     } else if !literal && !have_pat && eq(a, "--version") {
-      print("tokgrep 0.4.1\n")
+      print("tokgrep 0.4.2\n")
       ret 0
     } else if !literal && !have_pat && eq(a, "--selftest") {
       ret selftest()
