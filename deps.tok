@@ -536,6 +536,7 @@ fn selftest() -> i64 !io {
   eprint("selftest: failures\n")
   ret 1
 }
+// Entry point: print the dependency graph for the given files.
 fn main() -> i64 !io {
   nfiles := 0
   for i in 1..nargs() {

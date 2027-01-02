@@ -267,6 +267,7 @@ fn selftest() -> i64 !io {
   eprint("selftest: failures\n")
   ret 1
 }
+// Entry point: run a command repeatedly and report timing statistics.
 fn main() -> i64 !io {
   i := 1
   for i < nargs() {

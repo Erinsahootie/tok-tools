@@ -666,6 +666,7 @@ fn usage() !io {
   eprint("usage: tokindex <dir> <def|refs|callers|blast|stats> [name] [--depth N]\n")
   eprint("       tokindex --selftest | --help | --version\n")
 }
+// Entry point: report definitions, references and blast radius for a symbol.
 fn main() -> i64 !io {
   if nargs() >= 2 && eq(arg(1), "--version") { print("tokindex 0.8.0\n"); ret 0 }
   if nargs() >= 2 && eq(arg(1), "--help") { usage(); ret 0 }

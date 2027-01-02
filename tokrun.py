@@ -29,6 +29,7 @@ TOOLS = ("tokpack tokindex tokdigest tokpatch tokproof tokbrief tokdiag "
          "tokslice tokgrep tokcount tokstate").split()
 
 
+# Entry point: run a Tok tool, pass output through, auto-report token savings.
 def main(argv):
     task = None
     while argv and argv[0] == "--task":

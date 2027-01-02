@@ -43,7 +43,7 @@ for other projects: FOR-AI.md.
 - Debugging loops: `./tokloop record --cmd CMD --error ERR
   --note "hypothesis"` after every failed attempt. Exit 3 / STOP
   receipt at 3 same-signature failures means halt: summarise
-  tried/learned/root-cause guess, ask Erin or change hypothesis.
+  tried/learned/root-cause guess, ask the maintainer or change hypothesis.
   Never re-run an identical failing call hoping for a different
   result; feed back only the failing command + relevant error.
 - Webpages: pipe fetched HTML through `./tokweb` before reading

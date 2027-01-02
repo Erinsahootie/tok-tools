@@ -143,6 +143,7 @@ fn selftest() -> i64 !io {
   eprint("selftest: failures\n")
   ret 1
 }
+// Entry point: turn compiler/test errors into tiny structured JSON.
 fn main() -> i64 !io {
   if nargs() < 2 {
     eprint("usage: tokdiag FILE | tokdiag --selftest | tokdiag --version\n")

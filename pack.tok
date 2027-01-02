@@ -1268,6 +1268,7 @@ fn usage() !io {
   eprint("       tokpack --selftest | --help | --version\n")
   eprint("Packs highest-value slices of a repo under a token budget.\n")
 }
+// Entry point: pack a repository's relevant slices under a token budget.
 fn main() -> i64 !io {
   budget := 8000
   root := alloc(u8, 0)

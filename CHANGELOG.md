@@ -9,11 +9,11 @@ changelog: tok-lang `CHANGELOG.md`.
 
 ## 0.4.2 — 2026-12-23
 
-- Licence changed to GPL-3.0-or-later (Erin: keeping stuff open over maximum adoption). See LICENSE.
+- Licence changed to GPL-3.0-or-later (keeping stuff open over maximum adoption). See LICENSE.
 
 ## 0.4.1 — 2026-12-22
 
-- MCP descriptions distinct use-when-X-not-Y (Erin rule):
+- MCP descriptions distinct use-when-X-not-Y (rule):
   confusable pairs name the sibling to use instead
   (tokdigest/tokdiag, tokproof/tokbench, tokbrief/tokdoc,
   tokloop/tokstate, tokindex/tokgrep, tokskel/tokslice/
@@ -129,7 +129,7 @@ changelog: tok-lang `CHANGELOG.md`.
 - tokjanitor progress: long scans print
   `tokjanitor: scanning... N files, M dirs` to stderr every
   20,000 files (stdout report/JSON unchanged), `--quiet`
-  suppresses it, MCP passes `--quiet`. From Erin's first
+  suppresses it, MCP passes `--quiet`. From the maintainer's first
   on-box run over the whole Workspace, which sat silent.
 
 - tokloop, ninth tool: attempt ledger / loop breaker. Failures

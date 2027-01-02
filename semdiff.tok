@@ -473,6 +473,7 @@ fn selftest() -> i64 !io {
   eprint("selftest: failures\n")
   ret 1
 }
+// Entry point: semantic diff of two Tok files.
 fn main() -> i64 !io {
   paths := alloc(i64, 2)
   npaths := 0

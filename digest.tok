@@ -336,6 +336,7 @@ fn usage() !io {
   eprint("No file (or -) reads stdin. Default clusters repeats: one\n")
   eprint("exemplar per normalised pattern, count + first/last line.\n")
 }
+// Entry point: cluster repeated log lines into a compact digest.
 fn main() -> i64 !io {
   ctx := 2
   head := 20

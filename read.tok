@@ -838,6 +838,7 @@ fn help() -> i64 !io {
   print("               (the unchanged stub is still printed)\n")
   ret 0
 }
+// Entry point: re-read guard - stub unchanged files, show changed hunks.
 fn main() -> i64 !io {
   path := ""
   have_file := false

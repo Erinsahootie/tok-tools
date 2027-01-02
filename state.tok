@@ -738,6 +738,7 @@ fn kind_of(s:[]u8) -> i64 {
   if eq(s, "note") || eq(s, "notes") { ret 3 }
   ret 0 - 1
 }
+// Entry point: write/read a budget-capped handoff checkpoint.
 fn main() -> i64 !io {
   env_file := getenv_slice("TOKSTATE_FILE")
   if len(env_file) > 0 { g_file = env_file }

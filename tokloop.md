@@ -47,7 +47,7 @@ Exit codes: 0 ok, 3 STOP (limit reached), 2 usage, 1 I/O error.
 
 The stopping rule comes from the r/AI_Agents thread
 ["Best tools to save on token cost / usage in 2026?"](https://www.reddit.com/r/AI_Agents/s/WfEQnntexh),
-researched 2026-12-15 at Erin's request:
+researched 2026-12-15 at the maintainer's request:
 
 - **u/cliff-simpkins** — the CLAUDE.md stopping rule: after 3
   failed attempts at the same error, stop, write a <50-line

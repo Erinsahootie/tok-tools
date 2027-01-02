@@ -409,6 +409,7 @@ fn usage_out() !io {
   print("--check reports volatile lines; exit 1 if one sits\n")
   print("before the last static line.\n")
 }
+// Entry point: move volatile prompt lines last (prefix-cache guard).
 fn main() -> i64 !io {
   path := ""
   have_path := false

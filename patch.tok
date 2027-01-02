@@ -774,6 +774,7 @@ fn selftest() -> i64 !io {
   expect(pos == 0 && g_anchor_eof, "anchor whole file eof")
   ret g_test_fails
 }
+// Entry point: apply anchored patch hunks, all-or-nothing.
 fn main() -> i64 !io {
   check := false
   root := "."

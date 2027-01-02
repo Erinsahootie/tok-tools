@@ -718,6 +718,7 @@ fn help() -> i64 !io {
   print("Exit 0 matches, 1 no matches, 2 usage error.\n")
   ret 0
 }
+// Entry point: compact grep with capped, grouped hits for AI context.
 fn main() -> i64 !io {
   have_pat := false
   literal := false

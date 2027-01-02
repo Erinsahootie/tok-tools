@@ -1210,6 +1210,7 @@ fn help() -> i64 !io {
   print("  find names/ranges first with: tokskel FILE\n")
   ret 0
 }
+// Entry point: fetch one symbol's exact lines from a file.
 fn main() -> i64 !io {
   pos0 := ""
   pos1 := ""

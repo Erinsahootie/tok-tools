@@ -1270,6 +1270,7 @@ fn help() -> i64 !io {
   print("  --no-header  omit the '# tok-skel ...' stats header line\n")
   ret 0
 }
+// Entry point: print file skeletons (signatures and line ranges, bodies elided).
 fn main() -> i64 !io {
   files := 0
   readable := 0

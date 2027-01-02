@@ -796,6 +796,7 @@ fn usage() !io {
   eprint("usage: tokjson [FILE|-] [--expand]  (stdin if no FILE)\n")
   eprint("       tokjson --version | --selftest | --help\n")
 }
+// Entry point: compact JSON schema-first; --expand restores it losslessly.
 fn main() -> i64 !io {
   path := ""
   have_path := false

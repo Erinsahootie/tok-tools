@@ -1,7 +1,7 @@
 # Headless-first verification — tok-js / tok-ui
 
 Sandbox proof before on-box proof; keep claims separate:
-"proven in sandbox" ≠ "seen on Joel's box".
+"proven in sandbox" ≠ "seen on the reference machine".
 
 ## Patterns
 

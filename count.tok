@@ -637,6 +637,7 @@ fn help() -> i64 !io {
   print("chars_div_4 is the naive baseline, for comparison.\n")
   ret 0
 }
+// Entry point: estimate BPE token counts for files or stdin.
 fn main() -> i64 !io {
   path := ""
   have_input := false

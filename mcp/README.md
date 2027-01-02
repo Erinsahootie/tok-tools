@@ -131,7 +131,7 @@ nobody has submitted them, and the server is not listed anywhere
 yet. To publish, the repo owner needs to:
 
 1. Official registry: install `mcp-publisher`, authenticate as
-   the GitHub owner (`io.github.Erinsahootie/tok-tools` namespace
+   the GitHub owner (`io.github.<owner>/tok-tools` namespace
    is tied to that account), validate and publish `server.json`.
    Note the registry wants an installable package (npm/PyPI/OCI)
    or a remote URL for most listing types — a clone-and-run stdio

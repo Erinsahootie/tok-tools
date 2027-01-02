@@ -98,16 +98,19 @@ class ToolError(Exception):
     """Reported to the client as an MCP tool error (isError), not a crash."""
 
 
+# Log a diagnostic line to stderr (stdout carries MCP JSON-RPC).
 def log(*args):
     print("[tok-mcp]", *args, file=sys.stderr, flush=True)
 
 
+# Truncate tool output to the character cap, reporting whether it was cut.
 def truncate(text, limit=MAX_OUTPUT_CHARS):
     if len(text) <= limit:
         return text, False
     return text[:limit] + f"\n... [truncated at {limit} chars]", True
 
 
+# Resolve a path and enforce the TOK_MCP_ROOTS allowlist when set.
 def check_root(path):
     p = Path(path).expanduser()
     if not p.is_absolute():
@@ -120,6 +123,7 @@ def check_root(path):
     return p
 
 
+# Build any missing Tok tool binaries before serving tool calls.
 def ensure_binaries():
     bins = {n: TOOLS_DIR / n for n in ("tokpack", "tokindex", "tokdigest",
                                        "tokpatch", "tokproof", "tokbrief",
@@ -148,6 +152,7 @@ def ensure_binaries():
     return bins
 
 
+# Run a subprocess with timeout/cwd/env and capture its output.
 def run_cmd(cmd, inp=None, timeout=60, cwd=None, env=None):
     try:
         r = subprocess.run(cmd, input=inp, capture_output=True, text=True,
@@ -159,6 +164,7 @@ def run_cmd(cmd, inp=None, timeout=60, cwd=None, env=None):
     return r
 
 
+# Build an MCP tool result object from text and optional structured data.
 def result(text, structured=None, is_error=False):
     text, truncated = truncate(text)
     out = {"content": [{"type": "text", "text": text}], "isError": is_error}
@@ -169,6 +175,7 @@ def result(text, structured=None, is_error=False):
     return out
 
 
+# Build an MCP tool result from a finished subprocess, flagging failures.
 def tool_result_from_process(r, what, ok_codes=(0,)):
     text = r.stdout
     if r.stderr.strip():
@@ -182,6 +189,7 @@ def tool_result_from_process(r, what, ok_codes=(0,)):
 
 # ---------------------------------------------------------------- tools
 
+# MCP handler: pack a repository's relevant slices under a token budget.
 def t_tokpack(a):
     bins = ensure_binaries()
     d = check_root(req_str(a, "dir"))
@@ -219,6 +227,7 @@ def t_tokpack(a):
     return tool_result_from_process(run_cmd(cmd, timeout=120), "tokpack")
 
 
+# MCP handler: definitions, references, callers and blast radius of a symbol.
 def t_tokindex(a):
     bins = ensure_binaries()
     d = check_root(req_str(a, "dir"))
@@ -245,6 +254,7 @@ def t_tokindex(a):
     return tool_result_from_process(run_cmd(cmd, timeout=120), "tokindex")
 
 
+# MCP handler: cluster a log, keeping every distinct error pattern.
 def t_tokdigest(a):
     bins = ensure_binaries()
     text, path = a.get("text"), a.get("path")
@@ -274,6 +284,7 @@ def t_tokdigest(a):
         run_cmd(cmd, inp=text, timeout=120), "tokdigest")
 
 
+# MCP handler: apply anchored patch hunks (dry-run unless apply=true).
 def t_tokpatch(a):
     bins = ensure_binaries()
     patch = req_str(a, "patch")
@@ -293,6 +304,7 @@ def t_tokpatch(a):
     return tool_result_from_process(run_cmd(cmd, inp=patch, timeout=60), "tokpatch")
 
 
+# MCP handler: run a command and return a tiny proof receipt.
 def t_tokproof(a):
     bins = ensure_binaries()
     command = a.get("command")
@@ -332,6 +344,7 @@ def t_tokproof(a):
                   structured, is_error=r.returncode != 0)
 
 
+# MCP handler: generate a repository brief in budget.
 def t_tokbrief(a):
     bins = ensure_binaries()
     d = check_root(a.get("dir") or ".")
@@ -357,6 +370,7 @@ def t_tokbrief(a):
 
 
 
+# MCP handler: compiler/test log to tiny structured JSON.
 def t_tokdiag(a):
     bins = ensure_binaries()
     log = a.get("log")
@@ -369,6 +383,7 @@ def t_tokdiag(a):
         run_cmd([str(bins["tokdiag"]), str(p)], timeout=60), "tokdiag")
 
 
+# MCP handler: read-only disk/cache survey, tiny structured report.
 def t_tokjanitor(a):
     bins = ensure_binaries()
     dirs = a.get("dirs")
@@ -415,6 +430,7 @@ def t_tokjanitor(a):
     return result(text, structured, is_error=r.returncode != 0)
 
 
+# MCP handler: attempt ledger / loop breaker.
 def t_tokloop(a):
     bins = ensure_binaries()
     action = a.get("action", "record")
@@ -458,6 +474,7 @@ def t_tokloop(a):
 
 
 
+# MCP handler: webpage HTML to clean markdown.
 def t_tokweb(a):
     bins = ensure_binaries()
     html, path = a.get("html"), a.get("path")
@@ -498,6 +515,7 @@ def _files(a):
         out.append(str(p))
     return out
 
+# MCP handler: whitespace/indent normaliser.
 def t_tokfmt(a):
     bins=ensure_binaries(); cmd=[str(bins["tokfmt"])]
     mode=a.get("mode","stdout")
@@ -505,14 +523,17 @@ def t_tokfmt(a):
     if mode!="stdout": cmd.append("--"+mode)
     return tool_result_from_process(run_cmd(cmd+_files(a)),"tokfmt",ok_codes=(0,1) if mode=="check" else (0,))
 
+# MCP handler: tiny line linter.
 def t_toklint(a):
     bins=ensure_binaries()
     return tool_result_from_process(run_cmd([str(bins["toklint"])]+_files(a)),"toklint",ok_codes=(0,1))
 
+# MCP handler: dependency graph for given files.
 def t_tokdeps(a):
     bins=ensure_binaries()
     return tool_result_from_process(run_cmd([str(bins["tokdeps"])]+_files(a)),"tokdeps",ok_codes=(0,1))
 
+# MCP handler: run a command repeatedly, report timing statistics.
 def t_tokbench(a):
     bins=ensure_binaries(); command=a.get("command")
     if not isinstance(command,list) or not command or not all(isinstance(x,str) and x for x in command):
@@ -522,11 +543,13 @@ def t_tokbench(a):
     cmd=[str(bins["tokbench"]),"--runs",str(runs),"--json","--"]+command
     return tool_result_from_process(run_cmd(cmd,timeout=300),"tokbench",ok_codes=tuple(range(256)))
 
+# MCP handler: Tok source to tiny API docs.
 def t_tokdoc(a):
     bins=ensure_binaries(); cmd=[str(bins["tokdoc"])]
     if a.get("llms"): cmd.append("--llms")
     return tool_result_from_process(run_cmd(cmd+_files(a)),"tokdoc")
 
+# MCP handler: semantic diff of two Tok files.
 def t_toksemdiff(a):
     bins=ensure_binaries(); fs=_files({"files":[a.get("old"),a.get("new")]})
     return tool_result_from_process(run_cmd([str(bins["toksemdiff"]),"--json"]+fs),"toksemdiff",ok_codes=(0,1))
@@ -546,6 +569,7 @@ def _text_or_path(a, key, tool):
         raise ToolError(f"{key} too large")
     return text, None
 
+# MCP handler: schema-first JSON compactor, lossless expand.
 def t_tokjson(a):
     bins = ensure_binaries()
     text, path = _text_or_path(a, "json", "tokjson")
@@ -554,6 +578,7 @@ def t_tokjson(a):
     if path: cmd.append(path)
     return tool_result_from_process(run_cmd(cmd, inp=text, timeout=60), "tokjson")
 
+# MCP handler: volatile prompt lines last (prefix-cache guard).
 def t_tokpin(a):
     bins = ensure_binaries()
     text, path = _text_or_path(a, "prompt", "tokpin")
@@ -562,6 +587,7 @@ def t_tokpin(a):
     if path: cmd.append(path)
     return tool_result_from_process(run_cmd(cmd, inp=text, timeout=60), "tokpin", ok_codes=(0,1))
 
+# MCP handler: exact duplicate blocks to tombstones.
 def t_tokdedup(a):
     bins = ensure_binaries()
     text, path = _text_or_path(a, "text", "tokdedup")
@@ -579,6 +605,7 @@ def t_tokdedup(a):
 def _one_file(a,key="path"):
     return str(check_root(req_str(a,key)))
 
+# MCP handler: re-read guard - unchanged stub, changed hunks.
 def t_tokread(a):
     bins=ensure_binaries(); cmd=[str(bins["tokread"])]
     if a.get("force"): cmd.append("--force")
@@ -586,15 +613,18 @@ def t_tokread(a):
     cmd.append(_one_file(a))
     return tool_result_from_process(run_cmd(cmd),"tokread")
 
+# MCP handler: signatures and line ranges, bodies elided.
 def t_tokskel(a):
     bins=ensure_binaries()
     return tool_result_from_process(run_cmd([str(bins["tokskel"])]+_files(a)),"tokskel",ok_codes=(0,1))
 
+# MCP handler: one symbol's exact lines.
 def t_tokslice(a):
     bins=ensure_binaries()
     sym=req_str(a,"symbol")
     return tool_result_from_process(run_cmd([str(bins["tokslice"]),_one_file(a)+":"+sym]),"tokslice",ok_codes=(0,1))
 
+# MCP handler: compact grouped/capped literal grep.
 def t_tokgrep(a):
     bins=ensure_binaries(); cmd=[str(bins["tokgrep"])]
     if a.get("ignore_case"): cmd.append("--ignore-case")
@@ -609,6 +639,7 @@ def t_tokgrep(a):
     cmd+=[str(check_root(x)) for x in paths]
     return tool_result_from_process(run_cmd(cmd,timeout=120),"tokgrep",ok_codes=(0,1))
 
+# MCP handler: calibrated token estimate with error bar.
 def t_tokcount(a):
     bins=ensure_binaries(); cmd=[str(bins["tokcount"])]
     t=a.get("type","auto")
@@ -619,6 +650,7 @@ def t_tokcount(a):
     if path: cmd.append(path)
     return tool_result_from_process(run_cmd(cmd,inp=text),"tokcount")
 
+# MCP handler: budget-capped handoff checkpoint.
 def t_tokstate(a):
     bins=ensure_binaries(); cmd=[str(bins["tokstate"])]
     action=a.get("action","show")
@@ -634,6 +666,7 @@ def t_tokstate(a):
     if action=="next": cmd.append(req_str(a,"text"))
     return tool_result_from_process(run_cmd(cmd),"tokstate",ok_codes=(0,1))
 
+# Locate tokc.py for the compile/run/reference tools.
 def tokc_path():
     p = LANG_DIR / "tokc.py"
     if not p.is_file():
@@ -643,6 +676,7 @@ def tokc_path():
     return p
 
 
+# Compile Tok source to assembly in a temp directory via tokc.py.
 def compile_source(source, target, opt, elf, td):
     src = Path(td) / "prog.tok"
     src.write_text(source)
@@ -659,6 +693,7 @@ def compile_source(source, target, opt, elf, td):
     return r, out
 
 
+# MCP handler: compile Tok source to RISC-V or x86-64 assembly.
 def t_tok_compile(a):
     source = req_source(a)
     target = a.get("target", "x86_64")
@@ -676,6 +711,7 @@ def t_tok_compile(a):
                         "compiler_output": r.stdout + r.stderr})
 
 
+# MCP handler: compile and run Tok source natively (x86-64).
 def t_tok_run(a):
     source = req_source(a)
     timeout = a.get("timeout_seconds", 5)
@@ -710,6 +746,7 @@ def t_tok_run(a):
                   is_error=run.returncode != 0)
 
 
+# MCP handler: return a slice of the Tok reference on demand.
 def t_tok_reference(a):
     book = LANG_DIR / "book" / "Tok-for-AI.md"
     if not book.is_file():
@@ -750,6 +787,7 @@ def t_tok_reference(a):
     return result(out, {"sections": [h for h, _ in picked]})
 
 
+# Split reference text into headed sections for on-demand slices.
 def split_sections(text):
     parts = re.split(r"(?m)^(#{1,3} .+)$", text)
     sections = []
@@ -761,6 +799,7 @@ def split_sections(text):
     return sections
 
 
+# Required string argument from a tool call, or raise ToolError.
 def req_str(a, key):
     v = a.get(key)
     if not isinstance(v, str) or not v:
@@ -768,6 +807,7 @@ def req_str(a, key):
     return v
 
 
+# Required Tok source argument (inline or path) from a tool call.
 def req_source(a):
     source = req_str(a, "source")
     if len(source) > MAX_SOURCE_CHARS:
@@ -838,6 +878,7 @@ TOOL_MAP = {t["name"]: t for t in TOOLS}
 
 # ---------------------------------------------------------------- protocol
 
+# Dispatch one MCP JSON-RPC message to its method handler.
 def handle(msg):
     """Return a response dict, or None for notifications."""
     if not isinstance(msg, dict):
@@ -913,15 +954,18 @@ def handle(msg):
     return error(mid, -32601, f"Method not found: {method}")
 
 
+# Build a JSON-RPC success response envelope.
 def ok(mid, result_obj):
     return {"jsonrpc": "2.0", "id": mid, "result": result_obj}
 
 
+# Build a JSON-RPC error response envelope.
 def error(mid, code, message):
     return {"jsonrpc": "2.0", "id": mid,
             "error": {"code": code, "message": message}}
 
 
+# Entry point: serve MCP over stdio until end of input.
 def main():
     log(f"{SERVER_NAME} {SERVER_VERSION} tools={TOOLS_DIR} lang={LANG_DIR}"
         + (f" roots={ROOTS}" if ROOTS else ""))
